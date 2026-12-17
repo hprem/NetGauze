@@ -96,18 +96,102 @@ fn peer_type_matches(watch: &Option<WatchCounter>, peer_type: BmpPeerType) -> bo
     let Some(wc) = watch else { return true };
     match (wc, peer_type) {
         (WatchCounter::Rib, BmpPeerType::LocRibInstancePeer { .. }) => true,
-        (WatchCounter::AdjInPre, BmpPeerType::GlobalInstancePeer { adj_rib_out: false, post_policy: false, .. })
-        | (WatchCounter::AdjInPre, BmpPeerType::RdInstancePeer { adj_rib_out: false, post_policy: false, .. })
-        | (WatchCounter::AdjInPre, BmpPeerType::LocalInstancePeer { adj_rib_out: false, post_policy: false, .. }) => true,
-        (WatchCounter::AdjInPost, BmpPeerType::GlobalInstancePeer { adj_rib_out: false, post_policy: true, .. })
-        | (WatchCounter::AdjInPost, BmpPeerType::RdInstancePeer { adj_rib_out: false, post_policy: true, .. })
-        | (WatchCounter::AdjInPost, BmpPeerType::LocalInstancePeer { adj_rib_out: false, post_policy: true, .. }) => true,
-        (WatchCounter::AdjOutPre, BmpPeerType::GlobalInstancePeer { adj_rib_out: true, post_policy: false, .. })
-        | (WatchCounter::AdjOutPre, BmpPeerType::RdInstancePeer { adj_rib_out: true, post_policy: false, .. })
-        | (WatchCounter::AdjOutPre, BmpPeerType::LocalInstancePeer { adj_rib_out: true, post_policy: false, .. }) => true,
-        (WatchCounter::AdjOutPost, BmpPeerType::GlobalInstancePeer { adj_rib_out: true, post_policy: true, .. })
-        | (WatchCounter::AdjOutPost, BmpPeerType::RdInstancePeer { adj_rib_out: true, post_policy: true, .. })
-        | (WatchCounter::AdjOutPost, BmpPeerType::LocalInstancePeer { adj_rib_out: true, post_policy: true, .. }) => true,
+        (
+            WatchCounter::AdjInPre,
+            BmpPeerType::GlobalInstancePeer {
+                adj_rib_out: false,
+                post_policy: false,
+                ..
+            },
+        )
+        | (
+            WatchCounter::AdjInPre,
+            BmpPeerType::RdInstancePeer {
+                adj_rib_out: false,
+                post_policy: false,
+                ..
+            },
+        )
+        | (
+            WatchCounter::AdjInPre,
+            BmpPeerType::LocalInstancePeer {
+                adj_rib_out: false,
+                post_policy: false,
+                ..
+            },
+        ) => true,
+        (
+            WatchCounter::AdjInPost,
+            BmpPeerType::GlobalInstancePeer {
+                adj_rib_out: false,
+                post_policy: true,
+                ..
+            },
+        )
+        | (
+            WatchCounter::AdjInPost,
+            BmpPeerType::RdInstancePeer {
+                adj_rib_out: false,
+                post_policy: true,
+                ..
+            },
+        )
+        | (
+            WatchCounter::AdjInPost,
+            BmpPeerType::LocalInstancePeer {
+                adj_rib_out: false,
+                post_policy: true,
+                ..
+            },
+        ) => true,
+        (
+            WatchCounter::AdjOutPre,
+            BmpPeerType::GlobalInstancePeer {
+                adj_rib_out: true,
+                post_policy: false,
+                ..
+            },
+        )
+        | (
+            WatchCounter::AdjOutPre,
+            BmpPeerType::RdInstancePeer {
+                adj_rib_out: true,
+                post_policy: false,
+                ..
+            },
+        )
+        | (
+            WatchCounter::AdjOutPre,
+            BmpPeerType::LocalInstancePeer {
+                adj_rib_out: true,
+                post_policy: false,
+                ..
+            },
+        ) => true,
+        (
+            WatchCounter::AdjOutPost,
+            BmpPeerType::GlobalInstancePeer {
+                adj_rib_out: true,
+                post_policy: true,
+                ..
+            },
+        )
+        | (
+            WatchCounter::AdjOutPost,
+            BmpPeerType::RdInstancePeer {
+                adj_rib_out: true,
+                post_policy: true,
+                ..
+            },
+        )
+        | (
+            WatchCounter::AdjOutPost,
+            BmpPeerType::LocalInstancePeer {
+                adj_rib_out: true,
+                post_policy: true,
+                ..
+            },
+        ) => true,
         _ => false,
     }
 }
@@ -129,7 +213,12 @@ struct PeerTiming {
 
 impl PeerTiming {
     fn new() -> Self {
-        Self { advertised: 0, baseline: 0, connected_at: None, reached_at: None }
+        Self {
+            advertised: 0,
+            baseline: 0,
+            connected_at: None,
+            reached_at: None,
+        }
     }
 
     fn since_start(&self) -> u64 {
@@ -174,7 +263,10 @@ impl State {
     }
 
     fn active_peer_keys(&self) -> HashSet<PeerKey> {
-        self.active_connections.iter().map(|a| peer_key(*a)).collect()
+        self.active_connections
+            .iter()
+            .map(|a| peer_key(*a))
+            .collect()
     }
 
     fn active_peer_count(&self) -> usize {
@@ -477,8 +569,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
     // peers finish, without waiting for the next print-interval tick.
     match cli.interval {
         Some(secs) => {
-            let mut ticker =
-                tokio::time::interval(tokio::time::Duration::from_secs(secs));
+            let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(secs));
             ticker.tick().await; // skip the immediate first tick
             loop {
                 tokio::select! {
@@ -543,16 +634,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
         );
     }
 
-    let reached: Vec<Duration> = results
-        .iter()
-        .filter_map(|(_, t)| t.reached_at)
-        .collect();
+    let reached: Vec<Duration> = results.iter().filter_map(|(_, t)| t.reached_at).collect();
     if !reached.is_empty() {
         let avg = reached.iter().sum::<Duration>() / reached.len() as u32;
         println!("{}", "-".repeat(header.len()));
         println!(
             "{:<col_ip$} {:<col_ip$} {:>col_n$} {:>col_t$}",
-            "Average", "", "",
+            "Average",
+            "",
+            "",
             format!("{:.3}", avg.as_secs_f64()),
         );
     }

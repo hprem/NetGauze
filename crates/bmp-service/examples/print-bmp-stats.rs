@@ -169,7 +169,10 @@ impl Stats {
     }
 
     fn active_keys(&self) -> HashSet<PeerKey> {
-        self.active_connections.iter().map(|a| peer_key(*a)).collect()
+        self.active_connections
+            .iter()
+            .map(|a| peer_key(*a))
+            .collect()
     }
 
     fn print(&self) {
@@ -204,10 +207,23 @@ impl Stats {
             "{:<col_addr$} {:<col_addr$} {:>col_init$} {:>col$} {:>col$} {:>col$} \
              {:>col_rm$} {:>col_rm$} {:>col_rm$} {:>col_rm$} {:>col_rm$} \
              {:>col$} {:>col$} {:>col$} {:>col$} {:>col$} {:>col$}",
-            "Local", "Remote",
-            "Init", "Term", "PeerUp", "PeerDn",
-            "RIB", "Adj-InPre", "Adj-InPost", "Adj-OutPre", "Adj-OutPost",
-            "Adv", "Wdrn", "EoR", "StatsRpt", "Updates", "Routes",
+            "Local",
+            "Remote",
+            "Init",
+            "Term",
+            "PeerUp",
+            "PeerDn",
+            "RIB",
+            "Adj-InPre",
+            "Adj-InPost",
+            "Adj-OutPre",
+            "Adj-OutPost",
+            "Adv",
+            "Wdrn",
+            "EoR",
+            "StatsRpt",
+            "Updates",
+            "Routes",
         );
         let separator = "-".repeat(header.len());
 
@@ -228,11 +244,23 @@ impl Stats {
                 "{:<col_addr$} {:<col_addr$} {:>col_init$} {:>col$} {:>col$} {:>col$} \
                  {:>col_rm$} {:>col_rm$} {:>col_rm$} {:>col_rm$} {:>col_rm$} \
                  {:>col$} {:>col$} {:>col$} {:>col$} {:>col$} {:>col$}",
-                local_ip.to_string(), remote_ip.to_string(),
-                s.initiation, s.termination, s.peer_up, s.peer_down,
-                s.rib, s.adj_in_pre, s.adj_in_post, s.adj_out_pre, s.adj_out_post,
-                s.advertised, s.withdrawn, s.end_of_rib,
-                s.statistics_report, s.route_mirroring, s.mirrored_nlri,
+                local_ip.to_string(),
+                remote_ip.to_string(),
+                s.initiation,
+                s.termination,
+                s.peer_up,
+                s.peer_down,
+                s.rib,
+                s.adj_in_pre,
+                s.adj_in_post,
+                s.adj_out_pre,
+                s.adj_out_post,
+                s.advertised,
+                s.withdrawn,
+                s.end_of_rib,
+                s.statistics_report,
+                s.route_mirroring,
+                s.mirrored_nlri,
             );
         }
     }
@@ -306,7 +334,9 @@ fn count_mirroring_nlri(rm: &netgauze_bmp_pkt::v3::RouteMirroringMessage) -> u64
 }
 
 fn update_route_monitoring(ps: &mut PeerStats, peer_type: BmpPeerType, bgp_msg: &BgpMessage) {
-    let BgpMessage::Update(update) = bgp_msg else { return };
+    let BgpMessage::Update(update) = bgp_msg else {
+        return;
+    };
     let (advertised, withdrawn, is_eor) = count_bgp_update_nlri(update);
 
     // EoR markers signal end-of-RIB-dump, not actual route events — count them
@@ -319,16 +349,26 @@ fn update_route_monitoring(ps: &mut PeerStats, peer_type: BmpPeerType, bgp_msg: 
     // Increment per-type RouteMonitoring message counter (non-EoR only)
     match peer_type {
         BmpPeerType::LocRibInstancePeer { .. } => ps.rib += 1,
-        BmpPeerType::GlobalInstancePeer { adj_rib_out, post_policy, .. }
-        | BmpPeerType::RdInstancePeer { adj_rib_out, post_policy, .. }
-        | BmpPeerType::LocalInstancePeer { adj_rib_out, post_policy, .. } => {
-            match (adj_rib_out, post_policy) {
-                (false, false) => ps.adj_in_pre += 1,
-                (false, true) => ps.adj_in_post += 1,
-                (true, false) => ps.adj_out_pre += 1,
-                (true, true) => ps.adj_out_post += 1,
-            }
+        BmpPeerType::GlobalInstancePeer {
+            adj_rib_out,
+            post_policy,
+            ..
         }
+        | BmpPeerType::RdInstancePeer {
+            adj_rib_out,
+            post_policy,
+            ..
+        }
+        | BmpPeerType::LocalInstancePeer {
+            adj_rib_out,
+            post_policy,
+            ..
+        } => match (adj_rib_out, post_policy) {
+            (false, false) => ps.adj_in_pre += 1,
+            (false, true) => ps.adj_in_post += 1,
+            (true, false) => ps.adj_out_pre += 1,
+            (true, true) => ps.adj_out_post += 1,
+        },
         _ => {}
     }
 
@@ -338,16 +378,26 @@ fn update_route_monitoring(ps: &mut PeerStats, peer_type: BmpPeerType, bgp_msg: 
     // Accumulate per-type NLRI prefix counts
     match peer_type {
         BmpPeerType::LocRibInstancePeer { .. } => ps.rib_routes += advertised,
-        BmpPeerType::GlobalInstancePeer { adj_rib_out, post_policy, .. }
-        | BmpPeerType::RdInstancePeer { adj_rib_out, post_policy, .. }
-        | BmpPeerType::LocalInstancePeer { adj_rib_out, post_policy, .. } => {
-            match (adj_rib_out, post_policy) {
-                (false, false) => ps.adj_in_pre_routes += advertised,
-                (false, true) => ps.adj_in_post_routes += advertised,
-                (true, false) => ps.adj_out_pre_routes += advertised,
-                (true, true) => ps.adj_out_post_routes += advertised,
-            }
+        BmpPeerType::GlobalInstancePeer {
+            adj_rib_out,
+            post_policy,
+            ..
         }
+        | BmpPeerType::RdInstancePeer {
+            adj_rib_out,
+            post_policy,
+            ..
+        }
+        | BmpPeerType::LocalInstancePeer {
+            adj_rib_out,
+            post_policy,
+            ..
+        } => match (adj_rib_out, post_policy) {
+            (false, false) => ps.adj_in_pre_routes += advertised,
+            (false, true) => ps.adj_in_post_routes += advertised,
+            (true, false) => ps.adj_out_pre_routes += advertised,
+            (true, true) => ps.adj_out_post_routes += advertised,
+        },
         _ => {}
     }
 }
@@ -368,10 +418,10 @@ fn record_message(stats: &mut Stats, addr: AddrInfo, msg: &BmpMessage) {
                     ps.route_mirroring += 1;
                     ps.mirrored_nlri += count_mirroring_nlri(rm);
                 }
-                RouteMonitoring(rm) => update_route_monitoring(ps, rm.peer_header().peer_type(), rm.update_message()),
-                Experimental251(_)
-                | Experimental252(_)
-                | Experimental253(_)
+                RouteMonitoring(rm) => {
+                    update_route_monitoring(ps, rm.peer_header().peer_type(), rm.update_message())
+                }
+                Experimental251(_) | Experimental252(_) | Experimental253(_)
                 | Experimental254(_) => {}
             }
         }
@@ -387,10 +437,10 @@ fn record_message(stats: &mut Stats, addr: AddrInfo, msg: &BmpMessage) {
                     ps.route_mirroring += 1;
                     ps.mirrored_nlri += count_mirroring_nlri(rm);
                 }
-                RouteMonitoring(rm) => update_route_monitoring(ps, rm.peer_header().peer_type(), rm.update_message()),
-                Experimental251(_)
-                | Experimental252(_)
-                | Experimental253(_)
+                RouteMonitoring(rm) => {
+                    update_route_monitoring(ps, rm.peer_header().peer_type(), rm.update_message())
+                }
+                Experimental251(_) | Experimental252(_) | Experimental253(_)
                 | Experimental254(_) => {}
             }
         }
@@ -403,19 +453,29 @@ type SharedStats = Arc<Mutex<Stats>>;
 
 /// Build a JSON array of per-station entries for one RIB type.
 /// `msgs` selects the RM-message counter; `pfx` selects the NLRI-prefix counter.
-fn rib_json(stats: &Stats, msgs: impl Fn(&PeerStats) -> u64, pfx: impl Fn(&PeerStats) -> u64) -> Value {
+fn rib_json(
+    stats: &Stats,
+    msgs: impl Fn(&PeerStats) -> u64,
+    pfx: impl Fn(&PeerStats) -> u64,
+) -> Value {
     let active = stats.active_keys();
-    let mut peers: Vec<_> = stats.peers.iter().filter(|(k, _)| active.contains(*k)).collect();
-    peers.sort_by(|(a, _), (b, _)| a.cmp(b));
-    json!(peers
+    let mut peers: Vec<_> = stats
+        .peers
         .iter()
-        .map(|((local, remote), ps)| json!({
-            "local_ip":  local.to_string(),
-            "remote_ip": remote.to_string(),
-            "updates":   msgs(ps),
-            "prefixes":  pfx(ps),
-        }))
-        .collect::<Vec<_>>())
+        .filter(|(k, _)| active.contains(*k))
+        .collect();
+    peers.sort_by(|(a, _), (b, _)| a.cmp(b));
+    json!(
+        peers
+            .iter()
+            .map(|((local, remote), ps)| json!({
+                "local_ip":  local.to_string(),
+                "remote_ip": remote.to_string(),
+                "updates":   msgs(ps),
+                "prefixes":  pfx(ps),
+            }))
+            .collect::<Vec<_>>()
+    )
 }
 
 async fn api_locrib(State(s): State<SharedStats>) -> Json<Value> {
@@ -430,33 +490,51 @@ async fn api_adj_in_pre(State(s): State<SharedStats>) -> Json<Value> {
 
 async fn api_adj_in_post(State(s): State<SharedStats>) -> Json<Value> {
     let g = s.lock().unwrap();
-    Json(rib_json(&g, |ps| ps.adj_in_post, |ps| ps.adj_in_post_routes))
+    Json(rib_json(
+        &g,
+        |ps| ps.adj_in_post,
+        |ps| ps.adj_in_post_routes,
+    ))
 }
 
 async fn api_adj_out_pre(State(s): State<SharedStats>) -> Json<Value> {
     let g = s.lock().unwrap();
-    Json(rib_json(&g, |ps| ps.adj_out_pre, |ps| ps.adj_out_pre_routes))
+    Json(rib_json(
+        &g,
+        |ps| ps.adj_out_pre,
+        |ps| ps.adj_out_pre_routes,
+    ))
 }
 
 async fn api_adj_out_post(State(s): State<SharedStats>) -> Json<Value> {
     let g = s.lock().unwrap();
-    Json(rib_json(&g, |ps| ps.adj_out_post, |ps| ps.adj_out_post_routes))
+    Json(rib_json(
+        &g,
+        |ps| ps.adj_out_post,
+        |ps| ps.adj_out_post_routes,
+    ))
 }
 
 async fn api_mirror(State(s): State<SharedStats>) -> Json<Value> {
     let g = s.lock().unwrap();
     let active = g.active_keys();
-    let mut peers: Vec<_> = g.peers.iter().filter(|(k, _)| active.contains(*k)).collect();
-    peers.sort_by(|(a, _), (b, _)| a.cmp(b));
-    Json(json!(peers
+    let mut peers: Vec<_> = g
+        .peers
         .iter()
-        .map(|((local, remote), ps)| json!({
-            "local_ip":  local.to_string(),
-            "remote_ip": remote.to_string(),
-            "updates":   ps.route_mirroring,
-            "routes":    ps.mirrored_nlri,
-        }))
-        .collect::<Vec<_>>()))
+        .filter(|(k, _)| active.contains(*k))
+        .collect();
+    peers.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Json(json!(
+        peers
+            .iter()
+            .map(|((local, remote), ps)| json!({
+                "local_ip":  local.to_string(),
+                "remote_ip": remote.to_string(),
+                "updates":   ps.route_mirroring,
+                "routes":    ps.mirrored_nlri,
+            }))
+            .collect::<Vec<_>>()
+    ))
 }
 
 fn init_tracing() {
@@ -493,7 +571,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
                     stats.lock().unwrap().active_connections.remove(&addr);
                 }
             } else if let Err(tagged) = &req {
-                stats.lock().unwrap().peers.entry(peer_key(tagged.tag())).or_default().errors += 1;
+                stats
+                    .lock()
+                    .unwrap()
+                    .peers
+                    .entry(peer_key(tagged.tag()))
+                    .or_default()
+                    .errors += 1;
             }
             Ok::<Option<BmpServerResponse>, Infallible>(None)
         }
@@ -524,18 +608,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
         let api_stats = stats.clone();
         tokio::spawn(async move {
             let app = Router::new()
-                .route("/locrib",          get(api_locrib))
-                .route("/adj-rib-in-pre",  get(api_adj_in_pre))
+                .route("/locrib", get(api_locrib))
+                .route("/adj-rib-in-pre", get(api_adj_in_pre))
                 .route("/adj-rib-in-post", get(api_adj_in_post))
                 .route("/adj-rib-out-pre", get(api_adj_out_pre))
-                .route("/adj-rib-out-post",get(api_adj_out_post))
-                .route("/mirror",          get(api_mirror))
+                .route("/adj-rib-out-post", get(api_adj_out_post))
+                .route("/mirror", get(api_mirror))
                 .with_state(api_stats);
             let listener = tokio::net::TcpListener::bind(api_socket)
                 .await
                 .expect("REST API: bind failed");
             tracing::info!("REST API listening on {api_socket}");
-            axum::serve(listener, app).await.expect("REST API server error");
+            axum::serve(listener, app)
+                .await
+                .expect("REST API server error");
         });
     }
 
