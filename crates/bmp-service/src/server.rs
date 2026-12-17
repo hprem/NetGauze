@@ -87,7 +87,8 @@ impl BmpServer {
                         return Ok::<(), io::Error>(())
                     },
                 };
-                let addr_info = AddrInfo::new(local_addr, remote_addr);
+                let actual_local_addr = tcp_stream.local_addr().unwrap_or(local_addr);
+                let addr_info = AddrInfo::new(actual_local_addr, remote_addr);
                 let framed = Framed::new(tcp_stream, BmpCodec::default());
                 let svc = service.clone();
                 let watcher = handle.watcher();
@@ -161,6 +162,11 @@ impl BmpServer {
                     }
                 }
                 Err(err) => {
+                    info!(
+                        "decode error from {:?}: {:?}",
+                        addr_info.remote_socket(),
+                        err
+                    );
                     let tagged = Err(TaggedData::new(addr_info, err));
                     service.ready().await?;
                     service.call(tagged).await?;

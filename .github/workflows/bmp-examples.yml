@@ -1,0 +1,143 @@
+name: BMP examples
+
+# Build the print-bmp and print-bmp-stats example binaries and publish them as
+# workflow artifacts.
+#
+# The build runs on ubuntu-24.04, the latest Ubuntu LTS, and is verified by
+# running the published binaries inside an ubuntu:24.04 container, so the
+# artifacts are guaranteed to run on that release rather than merely compiling.
+#
+# The artifact version comes from the crate manifest rather than from git tags,
+# so the pipeline also works on forks that have no tags pushed.
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # Matches the artifacts produced by build; used to locate them in test.
+  ARTIFACT_SUFFIX: x86_64-unknown-linux-gnu
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    name: Calculate artifact name
+    outputs:
+      version: ${{ steps.meta.outputs.VERSION }}
+      suffix: ${{ steps.meta.outputs.SUFFIX }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Define artifact name parts
+        id: meta
+        run: |
+          VERSION=$(grep -m1 '^version' crates/bmp-service/Cargo.toml | cut -d'"' -f2)
+          SUFFIX="${ARTIFACT_SUFFIX}"
+          [ -n "${VERSION}" ] || { echo "could not read version"; exit 1; }
+          echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "SUFFIX=${SUFFIX}" >> "$GITHUB_OUTPUT"
+
+  build:
+    runs-on: ubuntu-24.04
+    needs: meta
+    name: Build ${{ matrix.example }} (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: print-bmp
+            target: x86_64-unknown-linux-gnu
+          - example: print-bmp-stats
+            target: x86_64-unknown-linux-gnu
+    env:
+      # bmp-service pulls no external libraries (pure Rust deps only), so no
+      # libcurl/pcre2 setup is needed here.
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build ${{ matrix.example }}
+        run: >-
+          cargo build --locked --release --target ${{ matrix.target }}
+          --example ${{ matrix.example }} -p netgauze-bmp-service
+      - name: Rename, strip and publish binary
+        id: artifact
+        # Cargo places example binaries under release/examples, not release.
+        run: |
+          dir="target/${{ matrix.target }}/release/examples"
+          name="${{ matrix.example }}-${{ needs.meta.outputs.version }}-g${{ github.sha }}-${{ needs.meta.outputs.suffix }}"
+          src="${dir}/${{ matrix.example }}"
+          test -f "${src}" || { echo "missing ${src}"; ls -l "${dir}" || true; exit 1; }
+          mv "${src}" "${dir}/${name}"
+          strip "${dir}/${name}"
+          # Informational: oldest GLIBC symbol version required must be <=
+          # Ubuntu 24.04's glibc (2.39).
+          objdump -T "${dir}/${name}" \
+            | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -5 || true
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "dir=${dir}" >> "$GITHUB_OUTPUT"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ steps.artifact.outputs.dir }}/${{ steps.artifact.outputs.name }}
+          retention-days: 30
+
+  test:
+    runs-on: ubuntu-24.04
+    needs: [meta, build]
+    name: Run on Ubuntu ${{ matrix.ubuntu }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: print-bmp
+            ubuntu: "24.04"
+          - example: print-bmp-stats
+            ubuntu: "24.04"
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: >-
+            ${{ matrix.example }}-${{ needs.meta.outputs.version }}-g*-${{ needs.meta.outputs.suffix }}
+          merge-multiple: true
+      - name: Run binary on Ubuntu ${{ matrix.ubuntu }}
+        # Executes the freshly built binary against the glibc it ships with,
+        # not the build runner's. --help parses the CLI and exits, exercising
+        # loading and startup without opening a BMP session.
+        #
+        # The artifact mount is read-only and artifact transfer may drop the
+        # executable bit, so the binary is copied to a writable path and made
+        # executable before being run.
+        run: |
+          docker run --rm \
+            -v "$PWD/artifacts:/artifacts:ro" \
+            "ubuntu:${{ matrix.ubuntu }}" \
+            bash -euo pipefail -c '
+              shopt -s nullglob
+              bins=(/artifacts/${{ matrix.example }}-*)
+              if [ "${#bins[@]}" -ne 1 ]; then
+                echo "expected 1 binary, got ${#bins[@]}"
+                exit 1
+              fi
+              ldd --version | awk 'NR==1'
+              cp "${bins[0]}" /tmp/example
+              chmod +x /tmp/example
+              /tmp/example --help >/dev/null
+              echo "OK: ${{ matrix.example }} runs on Ubuntu ${{ matrix.ubuntu }}"
+            '
