@@ -21,3 +21,6 @@ kafka-yang-consumer-cache/
 /crates/bmp-service/examples/*.log
 /crates/bmp-service/examples/*.bak.rs
 /crates/bmp-service/examples/.claude/
+
+# Binaries downloaded from CI by the release workflow docs
+/crates/bmp-service/examples/art/
