@@ -2786,7 +2786,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "netgauze-analytics"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "chrono",
  "either",
@@ -2800,7 +2800,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-bgp-pkt"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "arbitrary",
  "arbitrary_ext",
@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-bgp-speaker"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "arbitrary",
  "arbitrary_ext",
@@ -2850,7 +2850,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-bmp-pkt"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "arbitrary",
  "arbitrary_ext",
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-bmp-service"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-channel",
  "axum",
@@ -2909,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-collector"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -2967,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-flow-pkt"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "arbitrary",
  "arbitrary_ext",
@@ -2993,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-flow-service"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-channel",
  "bytes",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-fuzz"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "bytes",
  "futures-core",
@@ -3039,7 +3039,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-iana"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "arbitrary",
  "schemars 1.2.3",
@@ -3050,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-ipfix-code-generator"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "prettyplease 0.3.0",
  "proc-macro2",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-netconf-proto"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3091,7 +3091,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-parse-utils"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ipnet",
  "serde",
@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-pcap-decoder"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -3120,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-pcap-reader"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "pcap-parser",
  "pdu",
@@ -3128,7 +3128,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-service-core"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "arc-swap",
  "core_affinity",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-udp-notif-pkt"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "arbitrary",
  "arbitrary_ext",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-udp-notif-service"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-channel",
  "bytes",
@@ -3194,7 +3194,7 @@ dependencies = [
 
 [[package]]
 name = "netgauze-yang-push"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-channel",
  "bytes",
