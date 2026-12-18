@@ -48,26 +48,3 @@ jobs:
           tag_name: ${{ github.ref_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  # Publish crates to crates.io
-  publish-crates:
-    runs-on: ubuntu-latest
-    name: Publish crates to crates.io
-    needs: [ test-and-build ]
-    # Prereleases carry the example binaries only, so they must not reach
-    # crates.io. See scripts/create-bmp-release.sh.
-    if: ${{ !github.event.release.prerelease }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install stable
-        uses: dtolnay/rust-toolchain@stable
-      - name: Install curl-dev
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev libpcre2-dev
-          # Remove libxxhash-dev since libyang has issue with static link to it
-          sudo apt-get remove -y libxxhash-dev
-      - name: Publish crates
-        uses: katyo/publish-crates@v2
-        with:
-          registry-token: ${{ secrets.CARGO_REGISTRY_TOKEN }}
