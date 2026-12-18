@@ -27,6 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     name: Upload release artifacts
     needs: [ test-and-build, bmp-examples ]
+    # Prereleases already carry the binaries uploaded by the release script,
+    # so rebuilding and re-uploading them here would duplicate the assets.
+    if: ${{ !github.event.release.prerelease }}
     permissions:
       contents: write
     steps:
@@ -51,6 +54,9 @@ jobs:
     runs-on: ubuntu-latest
     name: Publish crates to crates.io
     needs: [ test-and-build ]
+    # Prereleases carry the example binaries only, so they must not reach
+    # crates.io. See scripts/create-bmp-release.sh.
+    if: ${{ !github.event.release.prerelease }}
     steps:
       - uses: actions/checkout@v7
       - name: Install stable
