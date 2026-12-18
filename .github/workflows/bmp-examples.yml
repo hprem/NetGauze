@@ -7,8 +7,13 @@ name: BMP examples
 # running the published binaries inside an ubuntu:24.04 container, so the
 # artifacts are guaranteed to run on that release rather than merely compiling.
 #
-# The artifact version comes from the crate manifest rather than from git tags,
-# so the pipeline also works on forks that have no tags pushed.
+# The artifact version prefers a git tag when one is reachable and falls back
+# to the crate manifest, so tagged releases name their artifacts after the tag
+# while forks without pushed tags still build.
+#
+# Artifacts are named netgauze-<example>-<version>-g<sha>-<suffix> so that
+# release.yml's "netgauze-*" upload filter picks them up. This workflow is also
+# callable so the release run builds the binaries inside that same run.
 
 on:
   push:
@@ -16,16 +21,17 @@ on:
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
-  # Matches the artifacts produced by build; used to locate them in test.
+  # Appended to every artifact name; used to locate them in test.
   ARTIFACT_SUFFIX: x86_64-unknown-linux-gnu
 
 jobs:
@@ -40,9 +46,18 @@ jobs:
       - name: Define artifact name parts
         id: meta
         run: |
-          VERSION=$(grep -m1 '^version' crates/bmp-service/Cargo.toml | cut -d'"' -f2)
+          # Prefer the annotated/latest tag version; forks have no tags, so fall
+          # back to the version declared in the crate manifest.
+          if TAG=$(git describe --tags --abbrev=0 2>/dev/null); then
+            VERSION=${TAG#v}
+            SOURCE=git-tag
+          else
+            VERSION=$(grep -m1 '^version' crates/bmp-service/Cargo.toml | cut -d'"' -f2)
+            SOURCE=crate-manifest
+          fi
           SUFFIX="${ARTIFACT_SUFFIX}"
-          [ -n "${VERSION}" ] || { echo "could not read version"; exit 1; }
+          [ -n "${VERSION}" ] || { echo "could not determine version"; exit 1; }
+          echo "version comes from ${SOURCE}"
           echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "SUFFIX=${SUFFIX}" >> "$GITHUB_OUTPUT"
 
@@ -78,7 +93,8 @@ jobs:
         # Cargo places example binaries under release/examples, not release.
         run: |
           dir="target/${{ matrix.target }}/release/examples"
-          name="${{ matrix.example }}-${{ needs.meta.outputs.version }}-g${{ github.sha }}-${{ needs.meta.outputs.suffix }}"
+          # netgauze- prefix so release.yml's "netgauze-*" upload filter matches.
+          name="netgauze-${{ matrix.example }}-${{ needs.meta.outputs.version }}-g${{ github.sha }}-${{ needs.meta.outputs.suffix }}"
           src="${dir}/${{ matrix.example }}"
           test -f "${src}" || { echo "missing ${src}"; ls -l "${dir}" || true; exit 1; }
           mv "${src}" "${dir}/${name}"
@@ -113,8 +129,10 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: artifacts
+          # Exact per-example pattern: a bare "netgauze-${example}-*" glob would
+          # also match the print-bmp-stats artifact.
           pattern: >-
-            ${{ matrix.example }}-${{ needs.meta.outputs.version }}-g*-${{ needs.meta.outputs.suffix }}
+            netgauze-${{ matrix.example }}-${{ needs.meta.outputs.version }}-g*-${{ needs.meta.outputs.suffix }}
           merge-multiple: true
       - name: Run binary on Ubuntu ${{ matrix.ubuntu }}
         # Executes the freshly built binary against the glibc it ships with,
@@ -130,7 +148,7 @@ jobs:
             "ubuntu:${{ matrix.ubuntu }}" \
             bash -euo pipefail -c '
               shopt -s nullglob
-              bins=(/artifacts/${{ matrix.example }}-*)
+              bins=(/artifacts/netgauze-${{ matrix.example }}-${{ needs.meta.outputs.version }}-g*-${{ needs.meta.outputs.suffix }})
               if [ "${#bins[@]}" -ne 1 ]; then
                 echo "expected 1 binary, got ${#bins[@]}"
                 exit 1

@@ -16,11 +16,17 @@ jobs:
     uses: ./.github/workflows/ci.yml
     secrets: inherit
 
+  # Build the BMP example binaries in this same run, so their artifacts are
+  # available to upload-release-artifacts below (download-artifact only sees
+  # artifacts from the current run).
+  bmp-examples:
+    uses: ./.github/workflows/bmp-examples.yml
+
   # Upload release artifacts to already existent GitHub releases
   upload-release-artifacts:
     runs-on: ubuntu-latest
     name: Upload release artifacts
-    needs: [ test-and-build ]
+    needs: [ test-and-build, bmp-examples ]
     permissions:
       contents: write
     steps:
@@ -28,6 +34,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: ./artifacts
+          # Matches both the ci.yml packages and the netgauze-print-bmp* binaries
           pattern: netgauze-*
           merge-multiple: true
       - name: Upload artifacts to release
