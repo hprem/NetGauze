@@ -20,9 +20,9 @@ Useful flags: `--run-id ID` to pin a run, `--branch`/`--target` to change where
 the run and tag come from, `--stable` to cut a normal release.
 
 The script marks the release a **prerelease**, which makes `release.yml` skip
-both crates.io publishing and its own artifact upload, so the binaries attached
-here are the release's only assets. Pass `--stable` to cut a normal release instead; that re-enables the full
-release path, including crates.io publishing.
+its artifact upload, so the binaries attached here are the release's only
+assets. Pass `--stable` for a normal release; `release.yml` then builds the
+examples again and uploads its own copies alongside the script's.
 
 Binaries carry the commit SHA they were built from, and the script warns when
 that SHA is not the tagged commit — an artifact from `main` is not necessarily
@@ -30,11 +30,10 @@ the code behind the tag.
 
 ## Cutting a full release
 
-Publishing a GitHub release runs `.github/workflows/release.yml`, which builds
-via `ci.yml` and `bmp-examples.yml` and attaches everything matching
-`netgauze-*` in one upload. The `ci.yml` RPM/DEB and `pcap-decoder` builds were
-removed, so the example binaries are the only artifacts a release carries.
-The release also publishes the crates to crates.io.
+Publishing a GitHub release runs `.github/workflows/release.yml`, which calls
+`ci.yml` and `bmp-examples.yml` and attaches everything matching `netgauze-*`
+in one upload. The RPM/DEB, `pcap-decoder` and crates.io publishing steps were
+removed, so the example binaries are all a release carries.
 
-Because that workflow is tag-driven (`git describe --tags` in `ci.yml`), the
-tag must exist on the GitHub remote before the release is published.
+`ci.yml` no longer triggers on tags, so nothing here depends on the tag being
+resolvable by `git describe`.
