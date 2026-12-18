@@ -26,9 +26,9 @@ behind the tag.
 
 Publishing a GitHub release runs `.github/workflows/release.yml`, which builds
 via `ci.yml` and `bmp-examples.yml` and attaches everything matching
-`netgauze-*` — the example binaries, RPM/DEB packages and `pcap-decoder` — in
-one upload. It also publishes the crates to crates.io, so a release cut here
-touches crates.io as well.
+`netgauze-*` in one upload. The `ci.yml` RPM/DEB and `pcap-decoder` builds were
+removed, so the example binaries are the only artifacts a release carries.
+The release also publishes the crates to crates.io.
 
-Because that workflow is tag-driven (`git describe --tags`), the tag must exist
-on the GitHub remote before the release is published.
+Because that workflow is tag-driven (`git describe --tags` in `ci.yml`), the
+tag must exist on the GitHub remote before the release is published.

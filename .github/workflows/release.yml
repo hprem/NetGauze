@@ -34,7 +34,8 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: ./artifacts
-          # Matches both the ci.yml packages and the netgauze-print-bmp* binaries
+          # The BMP examples workflow is the only source of netgauze-* artifacts
+          # now; the ci.yml RPM/DEB and pcap-decoder builds were dropped.
           pattern: netgauze-*
           merge-multiple: true
       - name: Upload artifacts to release
