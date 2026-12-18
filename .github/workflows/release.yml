@@ -27,6 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     name: Upload release artifacts
     needs: [ test-and-build, bmp-examples ]
+    # Prereleases already carry the binaries uploaded by the release script,
+    # so rebuilding and re-uploading them here would duplicate the assets.
+    if: ${{ !github.event.release.prerelease }}
     permissions:
       contents: write
     steps:
@@ -34,7 +37,8 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: ./artifacts
-          # Matches both the ci.yml packages and the netgauze-print-bmp* binaries
+          # The BMP examples workflow is the only source of netgauze-* artifacts
+          # now; the ci.yml RPM/DEB and pcap-decoder builds were dropped.
           pattern: netgauze-*
           merge-multiple: true
       - name: Upload artifacts to release
@@ -50,6 +54,9 @@ jobs:
     runs-on: ubuntu-latest
     name: Publish crates to crates.io
     needs: [ test-and-build ]
+    # Prereleases carry the example binaries only, so they must not reach
+    # crates.io. See scripts/create-bmp-release.sh.
+    if: ${{ !github.event.release.prerelease }}
     steps:
       - uses: actions/checkout@v7
       - name: Install stable

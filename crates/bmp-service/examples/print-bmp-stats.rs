@@ -13,51 +13,43 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::{Json, Router, extract::State, routing::get};
-use clap::Parser;
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::{Parser, ValueEnum};
 use serde_json::{Value, json};
-use tower::{ServiceBuilder, service_fn};
 
 use netgauze_bgp_pkt::BgpMessage;
 use netgauze_bgp_pkt::path_attribute::{MpReach, MpUnreach, PathAttributeValue};
 use netgauze_bgp_pkt::update::BgpUpdateMessage;
+use netgauze_bmp_pkt::codec::BmpCodecDecoderError;
 use netgauze_bmp_pkt::{BmpMessage, BmpPeerType};
 use netgauze_bmp_service::AddrInfo;
-use netgauze_bmp_service::handle::BmpServerHandle;
-use netgauze_bmp_service::server::{BmpRequest, BmpServer, BmpServerResponse};
+
+use common::{BoxError, CommonArgs, EventOut, Handler, Session};
 
 #[derive(Parser)]
 #[command(about = "Print periodic stats of BMP messages received from BMP speakers")]
 struct Cli {
-    /// IP address to listen on
-    #[arg(short, long, default_value = "0.0.0.0")]
-    address: IpAddr,
-
-    /// TCP port to listen on
-    #[arg(short, long, default_value_t = 33000)]
-    port: u16,
+    #[command(flatten)]
+    common: CommonArgs,
 
     /// Interval in seconds between stats prints
     #[arg(short, long, default_value_t = 10)]
     interval: u64,
 
-    /// IP address for the REST API server (omit to disable)
-    #[arg(long)]
-    api_addr: Option<IpAddr>,
-
-    /// TCP port for the REST API server
-    #[arg(long, default_value_t = 3030, requires = "api_addr")]
-    api_port: u16,
-
     /// Counter(s) to watch — exit when any active peer reaches --count.
-    /// Comma-separated subset of: rib, adj-in-pre, adj-in-post, adj-out-pre, adj-out-post,
-    /// mirror (Mirroring Updates), mir-routes (Mirroring Routes),
-    /// rib-routes, adj-in-pre-routes, adj-in-post-routes, adj-out-pre-routes, adj-out-post-routes
+    /// Comma-separated subset of: rib, adj-in-pre, adj-in-post, adj-out-pre,
+    /// adj-out-post, mirror (Mirroring Updates), mir-routes (Mirroring Routes),
+    /// rib-routes, adj-in-pre-routes, adj-in-post-routes, adj-out-pre-routes,
+    /// adj-out-post-routes
     #[arg(long, value_delimiter = ',', requires = "count")]
     watch: Vec<WatchCounter>,
 
@@ -118,7 +110,8 @@ struct PeerStats {
     adj_in_post: u64,  // adj_rib_out=false, post_policy=true
     adj_out_pre: u64,  // adj_rib_out=true,  post_policy=false
     adj_out_post: u64, // adj_rib_out=true,  post_policy=true
-    // NLRI prefix (route) counts per RIB type (similar to print-bmp-time count_advertised)
+    // NLRI prefix (route) counts per RIB type (similar to print-bmp-time
+    // count_advertised)
     rib_routes: u64,
     adj_in_pre_routes: u64,
     adj_in_post_routes: u64,
@@ -187,11 +180,13 @@ impl Stats {
         let col = 8;
         let col_rm = 11; // wide enough for "Adj-OutPost"
 
-        // Prefix width: Local + Remote + Init + Term + PeerUp + PeerDn (all with separators)
+        // Prefix width: Local + Remote + Init + Term + PeerUp + PeerDn (all
+        // with separators)
         let rm_offset = col_addr + 1 + col_addr + 1 + col_init + 1 + col + 1 + col + 1 + col + 1;
         let rm_width = col_rm * 5 + 4; // 5 RouteMonitoring sub-columns
 
-        // Gap between RouteMonitoring and Mirroring: space + Adv + Wdrn + EoR + StatsRpt
+        // Gap between RouteMonitoring and Mirroring: space + Adv + Wdrn + EoR +
+        // StatsRpt
         let mid_gap = 1 + (col + 1) * 4;
         let mirroring_width = col * 2 + 1; // 2 Mirroring sub-columns (Updates + Routes)
 
@@ -321,13 +316,9 @@ fn count_mirroring_nlri(rm: &netgauze_bmp_pkt::v3::RouteMirroringMessage) -> u64
     rm.mirrored()
         .iter()
         .map(|v| match v {
-            RouteMirroringValue::BgpMessage(MirroredBgpMessage::Parsed(bgp)) => {
-                if let BgpMessage::Update(update) = bgp {
-                    count_bgp_update_nlri(update).0
-                } else {
-                    0
-                }
-            }
+            RouteMirroringValue::BgpMessage(MirroredBgpMessage::Parsed(BgpMessage::Update(
+                update,
+            ))) => count_bgp_update_nlri(update).0,
             _ => 0,
         })
         .sum()
@@ -447,12 +438,14 @@ fn record_message(stats: &mut Stats, addr: AddrInfo, msg: &BmpMessage) {
     }
 }
 
-// ── REST API ──────────────────────────────────────────────────────────────────
+// ── REST API
+// ──────────────────────────────────────────────────────────────────
 
 type SharedStats = Arc<Mutex<Stats>>;
 
 /// Build a JSON array of per-station entries for one RIB type.
-/// `msgs` selects the RM-message counter; `pfx` selects the NLRI-prefix counter.
+/// `msgs` selects the RM-message counter; `pfx` selects the NLRI-prefix
+/// counter.
 fn rib_json(
     stats: &Stats,
     msgs: impl Fn(&PeerStats) -> u64,
@@ -464,7 +457,7 @@ fn rib_json(
         .iter()
         .filter(|(k, _)| active.contains(*k))
         .collect();
-    peers.sort_by(|(a, _), (b, _)| a.cmp(b));
+    peers.sort_by_key(|(a, _)| *a);
     json!(
         peers
             .iter()
@@ -523,7 +516,7 @@ async fn api_mirror(State(s): State<SharedStats>) -> Json<Value> {
         .iter()
         .filter(|(k, _)| active.contains(*k))
         .collect();
-    peers.sort_by(|(a, _), (b, _)| a.cmp(b));
+    peers.sort_by_key(|(a, _)| *a);
     Json(json!(
         peers
             .iter()
@@ -537,51 +530,66 @@ async fn api_mirror(State(s): State<SharedStats>) -> Json<Value> {
     ))
 }
 
-fn init_tracing() {
-    let subscriber = tracing_subscriber::FmtSubscriber::builder()
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
+// ── Session hooks
+// ─────────────────────────────────────────────────────────────
+
+struct StatsHandler {
+    stats: SharedStats,
+    interval: u64,
+    watch: Vec<WatchCounter>,
+    count: Option<u64>,
+}
+
+impl Handler for StatsHandler {
+    // The std::sync::Mutex is held only for a brief integer update (never
+    // across an await point), so contention across sessions is minimal.
+    fn on_message(&self, session: &Session, msg: &BmpMessage) {
+        record_message(&mut self.stats.lock().unwrap(), session.addr, msg);
+    }
+
+    fn on_decode_error(&self, session: &Session, _err: &BmpCodecDecoderError) {
+        self.stats
+            .lock()
+            .unwrap()
+            .peers
+            .entry(peer_key(session.addr))
+            .or_default()
+            .errors += 1;
+    }
+
+    fn on_close(&self, session: &Session) {
+        self.stats
+            .lock()
+            .unwrap()
+            .active_connections
+            .remove(&session.addr);
+    }
+
+    fn status(&self) -> Option<Value> {
+        let s = self.stats.lock().unwrap();
+        let watch: Vec<_> = self
+            .watch
+            .iter()
+            .filter_map(|w| w.to_possible_value().map(|v| v.get_name().to_string()))
+            .collect();
+        Some(json!({
+            "active_peers": s.active_keys().len(),
+            "peers_tracked": s.peers.len(),
+            "interval_secs": self.interval,
+            "watch": watch,
+            "count": self.count,
+        }))
+    }
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+async fn main() -> Result<(), BoxError> {
     let cli = Cli::parse();
-    init_tracing();
+    common::init_tracing(cli.common.log_level);
 
-    let local_socket = SocketAddr::new(cli.address, cli.port);
     let watch_counters = cli.watch.clone();
     let watch_count = cli.count;
-    let stats = Arc::new(Mutex::new(Stats::default()));
-
-    let stats_svc = stats.clone();
-    // No Tower Buffer — each connection task runs its own clone of this service
-    // concurrently. The std::sync::Mutex is held only for a brief integer update
-    // (never across an await point), so contention across 10 sessions is minimal.
-    let bmp_svc = ServiceBuilder::new().service(service_fn(move |req: BmpRequest| {
-        let stats = stats_svc.clone();
-        async move {
-            if let Ok(tagged) = &req {
-                let addr = tagged.tag();
-                if let Some(msg) = tagged.value() {
-                    let mut s = stats.lock().unwrap();
-                    record_message(&mut s, addr, msg);
-                } else {
-                    // None signals the TCP connection was closed
-                    stats.lock().unwrap().active_connections.remove(&addr);
-                }
-            } else if let Err(tagged) = &req {
-                stats
-                    .lock()
-                    .unwrap()
-                    .peers
-                    .entry(peer_key(tagged.tag()))
-                    .or_default()
-                    .errors += 1;
-            }
-            Ok::<Option<BmpServerResponse>, Infallible>(None)
-        }
-    }));
+    let stats: SharedStats = Arc::new(Mutex::new(Stats::default()));
 
     let done = Arc::new(tokio::sync::Notify::new());
     let done_printer = done.clone();
@@ -594,51 +602,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
             ticker.tick().await;
             let s = stats_printer.lock().unwrap();
             s.print();
-            if let Some(target) = watch_count {
-                if s.any_peer_reached(&watch_counters, target) {
-                    done_printer.notify_one();
-                    break;
-                }
+            if let Some(target) = watch_count
+                && s.any_peer_reached(&watch_counters, target)
+            {
+                done_printer.notify_one();
+                break;
             }
         }
     });
 
-    if let Some(api_ip) = cli.api_addr {
-        let api_socket = SocketAddr::new(api_ip, cli.api_port);
-        let api_stats = stats.clone();
-        tokio::spawn(async move {
-            let app = Router::new()
-                .route("/locrib", get(api_locrib))
-                .route("/adj-rib-in-pre", get(api_adj_in_pre))
-                .route("/adj-rib-in-post", get(api_adj_in_post))
-                .route("/adj-rib-out-pre", get(api_adj_out_pre))
-                .route("/adj-rib-out-post", get(api_adj_out_post))
-                .route("/mirror", get(api_mirror))
-                .with_state(api_stats);
-            let listener = tokio::net::TcpListener::bind(api_socket)
-                .await
-                .expect("REST API: bind failed");
-            tracing::info!("REST API listening on {api_socket}");
-            axum::serve(listener, app)
-                .await
-                .expect("REST API server error");
-        });
-    }
+    let stats_routes = Router::new()
+        .route("/locrib", get(api_locrib))
+        .route("/adj-rib-in-pre", get(api_adj_in_pre))
+        .route("/adj-rib-in-post", get(api_adj_in_post))
+        .route("/adj-rib-out-pre", get(api_adj_out_pre))
+        .route("/adj-rib-out-post", get(api_adj_out_post))
+        .route("/mirror", get(api_mirror))
+        .with_state(stats.clone());
 
-    let handle = BmpServerHandle::default();
-    let handle_clone = handle.clone();
-    let server_handle = tokio::spawn(async move {
-        let server = BmpServer::new(local_socket, handle_clone);
-        let _ = server.serve(bmp_svc).await;
+    let handler = Arc::new(StatsHandler {
+        stats,
+        interval: cli.interval,
+        watch: cli.watch.clone(),
+        count: cli.count,
     });
+    let server = common::start(
+        "print-bmp-stats",
+        &cli.common,
+        handler,
+        EventOut::Stderr,
+        stats_routes,
+    )
+    .await?;
 
-    if watch_count.is_some() {
-        tokio::select! {
-            _ = done.notified() => {},
-            _ = server_handle => {},
-        }
-    } else {
-        let (_server_ret,) = tokio::join!(server_handle);
+    tokio::select! {
+        _ = done.notified() => {},
+        r = server => r??,
     }
     Ok(())
 }

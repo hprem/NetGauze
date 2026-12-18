@@ -13,35 +13,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
 use std::io::BufRead;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use clap::Parser;
-use tokio::sync::Mutex;
-use tower::buffer::Buffer;
-use tower::{ServiceBuilder, service_fn};
+use axum::Router;
+use clap::{Parser, ValueEnum};
+use serde_json::{Value, json};
 
 use netgauze_bgp_pkt::BgpMessage;
 use netgauze_bgp_pkt::path_attribute::{MpReach, PathAttributeValue};
 use netgauze_bmp_pkt::{BmpMessage, BmpPeerType};
 use netgauze_bmp_service::AddrInfo;
-use netgauze_bmp_service::handle::BmpServerHandle;
-use netgauze_bmp_service::server::{BmpRequest, BmpServer, BmpServerResponse};
+
+use common::{BoxError, CommonArgs, EventOut, Handler, Session};
 
 #[derive(Parser)]
 #[command(about = "Measure time for each BMP peer to advertise a target number of prefixes")]
 struct Cli {
-    /// IP address to listen on
-    #[arg(short, long, default_value = "0.0.0.0")]
-    address: IpAddr,
-
-    /// TCP port to listen on
-    #[arg(short, long, default_value_t = 33000)]
-    port: u16,
+    #[command(flatten)]
+    common: CommonArgs,
 
     /// Number of BMP connections to wait for before prompting to start
     #[arg(short, long)]
@@ -53,12 +49,14 @@ struct Cli {
 
     /// Which counter to measure toward --prefixes.
     /// When omitted, all RouteMonitoring NLRI count regardless of peer type.
-    /// Values: rib, adj-in-pre, adj-in-post, adj-out-pre, adj-out-post, mirror, mir-routes
+    /// Values: rib, adj-in-pre, adj-in-post, adj-out-pre, adj-out-post, mirror,
+    /// mir-routes
     #[arg(long)]
     watch: Option<WatchCounter>,
 
     /// Wait for user to press Enter before starting the clock.
-    /// When omitted, the clock starts as soon as all expected connections are established.
+    /// When omitted, the clock starts as soon as all expected connections are
+    /// established.
     #[arg(long)]
     prompt: bool,
 
@@ -90,110 +88,36 @@ enum WatchCounter {
     MirRoutes,
 }
 
-/// Returns true when a RouteMonitoring message's peer type matches the watch filter.
-/// None means no filter — all RouteMonitoring messages count.
+/// Returns true when a RouteMonitoring message's peer type matches the watch
+/// filter. None means no filter — all RouteMonitoring messages count.
 fn peer_type_matches(watch: &Option<WatchCounter>, peer_type: BmpPeerType) -> bool {
     let Some(wc) = watch else { return true };
-    match (wc, peer_type) {
-        (WatchCounter::Rib, BmpPeerType::LocRibInstancePeer { .. }) => true,
-        (
-            WatchCounter::AdjInPre,
-            BmpPeerType::GlobalInstancePeer {
-                adj_rib_out: false,
-                post_policy: false,
-                ..
-            },
-        )
-        | (
-            WatchCounter::AdjInPre,
-            BmpPeerType::RdInstancePeer {
-                adj_rib_out: false,
-                post_policy: false,
-                ..
-            },
-        )
-        | (
-            WatchCounter::AdjInPre,
-            BmpPeerType::LocalInstancePeer {
-                adj_rib_out: false,
-                post_policy: false,
-                ..
-            },
-        ) => true,
-        (
-            WatchCounter::AdjInPost,
-            BmpPeerType::GlobalInstancePeer {
-                adj_rib_out: false,
-                post_policy: true,
-                ..
-            },
-        )
-        | (
-            WatchCounter::AdjInPost,
-            BmpPeerType::RdInstancePeer {
-                adj_rib_out: false,
-                post_policy: true,
-                ..
-            },
-        )
-        | (
-            WatchCounter::AdjInPost,
-            BmpPeerType::LocalInstancePeer {
-                adj_rib_out: false,
-                post_policy: true,
-                ..
-            },
-        ) => true,
-        (
-            WatchCounter::AdjOutPre,
-            BmpPeerType::GlobalInstancePeer {
-                adj_rib_out: true,
-                post_policy: false,
-                ..
-            },
-        )
-        | (
-            WatchCounter::AdjOutPre,
-            BmpPeerType::RdInstancePeer {
-                adj_rib_out: true,
-                post_policy: false,
-                ..
-            },
-        )
-        | (
-            WatchCounter::AdjOutPre,
-            BmpPeerType::LocalInstancePeer {
-                adj_rib_out: true,
-                post_policy: false,
-                ..
-            },
-        ) => true,
-        (
-            WatchCounter::AdjOutPost,
-            BmpPeerType::GlobalInstancePeer {
-                adj_rib_out: true,
-                post_policy: true,
-                ..
-            },
-        )
-        | (
-            WatchCounter::AdjOutPost,
-            BmpPeerType::RdInstancePeer {
-                adj_rib_out: true,
-                post_policy: true,
-                ..
-            },
-        )
-        | (
-            WatchCounter::AdjOutPost,
-            BmpPeerType::LocalInstancePeer {
-                adj_rib_out: true,
-                post_policy: true,
-                ..
-            },
-        ) => true,
-        _ => false,
-    }
+    let (adj_rib_out, post_policy) = match peer_type {
+        BmpPeerType::LocRibInstancePeer { .. } => return matches!(wc, WatchCounter::Rib),
+        BmpPeerType::GlobalInstancePeer {
+            adj_rib_out,
+            post_policy,
+            ..
+        }
+        | BmpPeerType::RdInstancePeer {
+            adj_rib_out,
+            post_policy,
+            ..
+        }
+        | BmpPeerType::LocalInstancePeer {
+            adj_rib_out,
+            post_policy,
+            ..
+        } => (adj_rib_out, post_policy),
+        _ => return false,
+    };
+    matches!(
+        (wc, adj_rib_out, post_policy),
+        (WatchCounter::AdjInPre, false, false)
+            | (WatchCounter::AdjInPost, false, true)
+            | (WatchCounter::AdjOutPre, true, false)
+            | (WatchCounter::AdjOutPost, true, true)
+    )
 }
 
 fn peer_key(addr: AddrInfo) -> PeerKey {
@@ -203,11 +127,14 @@ fn peer_key(addr: AddrInfo) -> PeerKey {
 struct PeerTiming {
     /// Total advertised prefixes seen so far
     advertised: u64,
-    /// Snapshot of advertised at measurement start (prompt mode: prefixes before Enter don't count)
+    /// Snapshot of advertised at measurement start (prompt mode: prefixes
+    /// before Enter don't count)
     baseline: u64,
-    /// Per-peer clock: set on first BMP message (auto) or on Enter press (prompt)
+    /// Per-peer clock: set on first BMP message (auto) or on Enter press
+    /// (prompt)
     connected_at: Option<Instant>,
-    /// Elapsed since connected_at when the target prefix count was first reached
+    /// Elapsed since connected_at when the target prefix count was first
+    /// reached
     reached_at: Option<Duration>,
 }
 
@@ -235,7 +162,8 @@ struct State {
     /// Peers locked in at measurement start — the set we wait for
     measuring_peers: HashSet<PeerKey>,
     target_prefixes: u64,
-    /// When true, start_measuring() fires automatically once expected_connections are active
+    /// When true, start_measuring() fires automatically once
+    /// expected_connections are active
     auto_start: bool,
     expected_connections: usize,
     /// Only count NLRI from this RIB type; None counts all RouteMonitoring
@@ -283,7 +211,8 @@ impl State {
             // prompt mode: only count prefixes received after Enter is pressed;
             //   all peers share the same clock (Enter press time)
             // auto-start mode: count all prefixes from the very beginning;
-            //   each peer's clock starts when its first BMP message arrived (already set)
+            //   each peer's clock starts when its first BMP message arrived
+            // (already set)
             t.baseline = if self.auto_start { 0 } else { t.advertised };
             if !self.auto_start {
                 t.connected_at = Some(now);
@@ -404,8 +333,9 @@ fn record_message(state: &mut State, addr: AddrInfo, msg: &BmpMessage) {
     state.active_connections.insert(addr);
     let key = peer_key(addr);
 
-    // Record the per-peer connection time on the very first message from this peer.
-    // This is the most accurate approximation of when the socket was established.
+    // Record the per-peer connection time on the very first message from this
+    // peer. This is the most accurate approximation of when the socket was
+    // established.
     {
         let t = state.peers.entry(key).or_insert_with(PeerTiming::new);
         if t.connected_at.is_none() {
@@ -413,7 +343,8 @@ fn record_message(state: &mut State, addr: AddrInfo, msg: &BmpMessage) {
         }
     }
 
-    // Auto-start: fire as soon as the expected number of distinct peers are connected
+    // Auto-start: fire as soon as the expected number of distinct peers are
+    // connected
     if state.auto_start
         && !state.measuring
         && state.active_peer_count() >= state.expected_connections
@@ -474,21 +405,60 @@ fn record_message(state: &mut State, addr: AddrInfo, msg: &BmpMessage) {
     }
 }
 
-fn init_tracing() {
-    // Route tracing to stderr so it doesn't interfere with result output on stdout
-    let subscriber = tracing_subscriber::FmtSubscriber::builder()
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(std::io::stderr)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
+// ── Session hooks
+// ─────────────────────────────────────────────────────────────
+
+struct TimeHandler {
+    state: Arc<Mutex<State>>,
+}
+
+impl Handler for TimeHandler {
+    fn on_message(&self, session: &Session, msg: &BmpMessage) {
+        record_message(&mut self.state.lock().unwrap(), session.addr, msg);
+    }
+
+    fn on_close(&self, session: &Session) {
+        self.state
+            .lock()
+            .unwrap()
+            .active_connections
+            .remove(&session.addr);
+    }
+
+    fn status(&self) -> Option<Value> {
+        let s = self.state.lock().unwrap();
+        let done = s
+            .measuring_peers
+            .iter()
+            .filter(|k| s.peers.get(k).is_some_and(|p| p.reached_at.is_some()))
+            .count();
+        let phase = if s.all_done() {
+            "done"
+        } else if s.measuring {
+            "measuring"
+        } else {
+            "waiting_for_connections"
+        };
+        Some(json!({
+            "phase": phase,
+            "active_peers": s.active_peer_count(),
+            "expected_connections": s.expected_connections,
+            "target_prefixes": s.target_prefixes,
+            "watch": s.watch_counter.as_ref()
+                .and_then(|w| w.to_possible_value())
+                .map(|v| v.get_name().to_string()),
+            "peers_measuring": s.measuring_peers.len(),
+            "peers_done": done,
+            "elapsed_secs": s.start_time.map(|t| t.elapsed().as_secs_f64()),
+        }))
+    }
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+async fn main() -> Result<(), BoxError> {
     let cli = Cli::parse();
-    init_tracing();
+    common::init_tracing(cli.common.log_level);
 
-    let local_socket = SocketAddr::new(cli.address, cli.port);
     let target_prefixes = cli.prefixes;
     let expected_connections = cli.connections;
 
@@ -499,35 +469,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
         cli.watch,
     )));
 
-    let state_svc = state.clone();
-    let svc = ServiceBuilder::new().service(service_fn(move |req: BmpRequest| {
-        let state = state_svc.clone();
-        async move {
-            if let Ok(tagged) = &req {
-                let addr = tagged.tag();
-                if let Some(msg) = tagged.value() {
-                    record_message(&mut *state.lock().await, addr, msg);
-                } else {
-                    state.lock().await.active_connections.remove(&addr);
-                }
-            }
-            Ok::<Option<BmpServerResponse>, Infallible>(None)
-        }
-    }));
-
-    let buffer_svc = Buffer::new(svc, 1000);
-    let handle = BmpServerHandle::default();
-    let handle_clone = handle.clone();
-    tokio::spawn(async move {
-        let server = BmpServer::new(local_socket, handle_clone);
-        let _ = server.serve(buffer_svc).await;
-    });
+    // Keep the server task alive for the life of main (dropping a JoinHandle
+    // does not cancel the task).
+    let _server = common::start(
+        "print-bmp-time",
+        &cli.common,
+        Arc::new(TimeHandler {
+            state: state.clone(),
+        }),
+        EventOut::Stderr,
+        Router::new(),
+    )
+    .await?;
 
     // Phase 1: Wait for expected number of connections
-    eprintln!("Listening on {local_socket}");
     eprintln!("Waiting for {expected_connections} BMP connection(s)...");
     loop {
-        let count = state.lock().await.active_peer_count();
+        let count = state.lock().unwrap().active_peer_count();
         if count >= expected_connections {
             break;
         }
@@ -547,16 +505,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
         .await
         .ok();
 
-        let mut s = state.lock().await;
+        let mut s = state.lock().unwrap();
         s.start_measuring();
         eprintln!(
             "Measuring started — waiting for {target_prefixes} prefixes on {} peer(s)...\n",
             s.measuring_peers.len()
         );
     } else {
-        // Auto-start fired from inside record_message when the Nth connection arrived.
-        // By the time the Phase 1 loop exits, start_time is already set.
-        let s = state.lock().await;
+        // Auto-start fired from inside record_message when the Nth connection
+        // arrived. By the time the Phase 1 loop exits, start_time is already
+        // set.
+        let s = state.lock().unwrap();
         eprintln!(
             "Measuring started automatically — waiting for {target_prefixes} prefixes on {} peer(s)...\n",
             s.measuring_peers.len()
@@ -564,9 +523,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
     }
 
     // Phase 4: Poll until every measuring peer reaches the target.
-    // Print a progress table each tick if --interval was given; otherwise wait silently.
-    // A fast 100 ms done-check runs in parallel so the loop exits immediately when all
-    // peers finish, without waiting for the next print-interval tick.
+    // Print a progress table each tick if --interval was given; otherwise wait
+    // silently. A fast 100 ms done-check runs in parallel so the loop exits
+    // immediately when all peers finish, without waiting for the next
+    // print-interval tick.
     match cli.interval {
         Some(secs) => {
             let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(secs));
@@ -574,7 +534,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let s = state.lock().await;
+                        let s = state.lock().unwrap();
                         s.print_progress();
                         if s.all_done() {
                             break;
@@ -583,7 +543,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
                     _ = async {
                         loop {
                             tokio::time::sleep(Duration::from_millis(100)).await;
-                            if state.lock().await.all_done() {
+                            if state.lock().unwrap().all_done() {
                                 break;
                             }
                         }
@@ -593,14 +553,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>
         }
         None => loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if state.lock().await.all_done() {
+            if state.lock().unwrap().all_done() {
                 break;
             }
         },
     }
 
     // Phase 5: Print the final results table to stdout
-    let s = state.lock().await;
+    let s = state.lock().unwrap();
     let col_ip = 16;
     let col_n = 12;
     let col_t = 12;
