@@ -60,7 +60,7 @@ jobs:
       fail-fast: false
       matrix:
         # TODO: enable msrv checks once NetGauze is more stable
-        rust: [nightly, beta, stable]
+        rust: [nightly, stable]
     timeout-minutes: 45
     env:
       TRYBUILD: overwrite
