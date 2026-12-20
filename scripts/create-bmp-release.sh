@@ -3,9 +3,8 @@
 # Cut a release containing only the print-bmp* binaries built by the latest
 # successful "BMP examples" workflow run.
 #
-# The release is a prerelease, which makes Release skip both crates.io
-# publishing and its own artifact upload — the binaries attached here are the
-# only assets on the release.
+# The release is a prerelease, which makes Release skip its artifact upload —
+# the binaries attached here are the only assets on the release.
 #
 # Usage:
 #   scripts/create-bmp-release.sh v0.15.0 [--run-id ID] [--branch main]
