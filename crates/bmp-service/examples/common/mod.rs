@@ -46,11 +46,13 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
-use tokio_util::codec::Framed;
+use tokio_util::bytes::BytesMut;
+use tokio_util::codec::{Decoder, Framed};
 use tracing::level_filters::LevelFilter;
 
 use netgauze_bmp_pkt::BmpMessage;
 use netgauze_bmp_pkt::codec::{BmpCodec, BmpCodecDecoderError};
+use netgauze_bmp_pkt::wire::deserializer::BmpMessageParsingError;
 use netgauze_bmp_service::AddrInfo;
 
 #[cfg(unix)]
@@ -89,6 +91,13 @@ pub struct CommonArgs {
     #[arg(long, value_name = "SECS", requires = "connect")]
     pub reconnect: Option<u64>,
 
+    /// Close the session on the first message that fails to decode. By
+    /// default the message is reported and skipped, and the session goes on;
+    /// it is closed only when the stream itself can't be followed (a bad BMP
+    /// version or message length).
+    #[arg(long)]
+    pub close_on_decode_error: bool,
+
     /// IP address for the REST API server (omit to disable)
     #[arg(long)]
     pub api_addr: Option<IpAddr>,
@@ -124,7 +133,9 @@ pub struct Session {
 pub trait Handler: Send + Sync + 'static {
     fn on_message(&self, session: &Session, msg: &BmpMessage);
 
-    /// Called once before the session is closed because of `err`.
+    /// Called for each message that fails to decode. The session then goes on,
+    /// unless `err` leaves the stream out of sync or --close-on-decode-error
+    /// is set, in which case it is closed next.
     fn on_decode_error(&self, _session: &Session, _err: &BmpCodecDecoderError) {}
 
     /// Called after the session is closed, for whatever reason.
@@ -203,6 +214,7 @@ struct App {
     conns: Mutex<HashMap<u64, ConnEntry>>,
     slots: Vec<Arc<Slot>>,
     reconnect: Option<Duration>,
+    close_on_decode_error: bool,
     counters: Counters,
 }
 
@@ -341,6 +353,43 @@ fn tcp_info(_fd: RawFd) -> io::Result<Value> {
 // ── Session handling
 // ──────────────────────────────────────────────────────────
 
+/// [`BmpCodec`], but a message that fails to parse is returned as an
+/// `Ok(Some(Err(..)))` item rather than as a decoder error, which would end
+/// the `Framed` stream.
+///
+/// BMP has no resync marker (RFC 7854 §4.1), but [`BmpCodec`] reads a whole
+/// message by its length before parsing it, so the stream stays in sync after
+/// a message that fails to parse. Only errors in the common header itself (a
+/// bad version or length) leave it out of sync; those stay decoder errors.
+#[derive(Debug, Default)]
+struct SessionCodec(BmpCodec);
+
+/// Whether the stream can't be followed after `err`.
+fn out_of_sync(err: &BmpCodecDecoderError) -> bool {
+    !matches!(
+        err,
+        BmpCodecDecoderError::BmpMessageParsingError(e)
+            if !matches!(
+                e,
+                BmpMessageParsingError::UndefinedBmpVersion { .. }
+                    | BmpMessageParsingError::InvalidBmpLength { .. }
+            )
+    )
+}
+
+impl Decoder for SessionCodec {
+    type Item = Result<BmpMessage, BmpCodecDecoderError>;
+    type Error = BmpCodecDecoderError;
+
+    fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.0.decode(buf) {
+            Ok(msg) => Ok(msg.map(Ok)),
+            Err(err) if out_of_sync(&err) => Err(err),
+            Err(err) => Ok(Some(Err(err))),
+        }
+    }
+}
+
 /// Decode BMP messages from `stream` and pass them to the handler until the
 /// stream closes. Registers the connection for the REST API while it is live.
 async fn run_session(app: Arc<App>, id: u64, stream: TcpStream, slot: Option<usize>) {
@@ -377,20 +426,29 @@ async fn run_session(app: Arc<App>, id: u64, stream: TcpStream, slot: Option<usi
         id,
         addr: AddrInfo::new(local, remote),
     };
-    let mut framed = Framed::new(stream, BmpCodec::default());
+    let mut framed = Framed::new(stream, SessionCodec::default());
     let (by, reason) = loop {
         tokio::select! {
             _ = &mut close_rx => break ("local", "api_clear".to_string()),
             item = framed.next() => match item {
                 None => break ("peer", "eof".to_string()),
-                Some(Ok(msg)) => {
+                Some(Ok(Ok(msg))) => {
                     messages.fetch_add(1, Ordering::Relaxed);
                     app.handler.on_message(&session, &msg);
+                }
+                // A message that failed to parse; the stream is still in sync
+                Some(Ok(Err(err))) => {
+                    app.counters.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    app.handler.on_decode_error(&session, &err);
+                    if app.close_on_decode_error {
+                        break ("local", "decode_error".to_string());
+                    }
                 }
                 Some(Err(BmpCodecDecoderError::IoError(e))) => break ("peer", io_error_str_name(&e)),
                 Some(Err(BmpCodecDecoderError::Incomplete(_))) => {
                     break ("peer", "eof_mid_message".to_string())
                 }
+                // The stream is out of sync: the session can't go on
                 Some(Err(err)) => {
                     app.counters.decode_errors.fetch_add(1, Ordering::Relaxed);
                     app.handler.on_decode_error(&session, &err);
@@ -847,6 +905,7 @@ pub async fn start(
         conns: Mutex::new(HashMap::new()),
         slots,
         reconnect: args.reconnect.map(Duration::from_secs),
+        close_on_decode_error: args.close_on_decode_error,
         counters: Counters::default(),
     });
 
