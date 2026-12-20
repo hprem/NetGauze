@@ -245,6 +245,69 @@ impl BmpPeerType {
             Self::Experimental254 { .. } => BmpPeerTypeCode::Experimental254,
         }
     }
+
+    /// The O flag ([RFC 8671](https://datatracker.ietf.org/doc/html/rfc8671)):
+    /// `true` for Adj-RIB-Out, `false` for Adj-RIB-In, and for the peer types
+    /// that have no O flag.
+    pub const fn adj_rib_out(&self) -> bool {
+        match self {
+            Self::GlobalInstancePeer { adj_rib_out, .. }
+            | Self::RdInstancePeer { adj_rib_out, .. }
+            | Self::LocalInstancePeer { adj_rib_out, .. } => *adj_rib_out,
+            _ => false,
+        }
+    }
+
+    /// `true` for the peer types that have an O flag (RFC 8671).
+    pub const fn has_adj_rib_out_flag(&self) -> bool {
+        matches!(
+            self,
+            Self::GlobalInstancePeer { .. }
+                | Self::RdInstancePeer { .. }
+                | Self::LocalInstancePeer { .. }
+        )
+    }
+
+    /// The same peer type with the O flag set to `adj_rib_out` (unchanged for
+    /// the peer types that have no O flag).
+    pub const fn with_adj_rib_out(self, adj_rib_out: bool) -> Self {
+        match self {
+            Self::GlobalInstancePeer {
+                ipv6,
+                post_policy,
+                asn2,
+                ..
+            } => Self::GlobalInstancePeer {
+                ipv6,
+                post_policy,
+                asn2,
+                adj_rib_out,
+            },
+            Self::RdInstancePeer {
+                ipv6,
+                post_policy,
+                asn2,
+                ..
+            } => Self::RdInstancePeer {
+                ipv6,
+                post_policy,
+                asn2,
+                adj_rib_out,
+            },
+            Self::LocalInstancePeer {
+                ipv6,
+                post_policy,
+                asn2,
+                ..
+            } => Self::LocalInstancePeer {
+                ipv6,
+                post_policy,
+                asn2,
+                adj_rib_out,
+            },
+            other => other,
+        }
+    }
 }
 
 /// A non-negative integer that monotonically increases
@@ -315,6 +378,13 @@ fn arbitrary_ipv4(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Ipv4
 
 /// PeerKey is used to identify a BMP peer. This key is unique only
 /// to the BMP session.
+///
+/// Two keys are equal when they have the same peer address, peer type (its
+/// IANA code), RD, ASN and BGP ID, and the same O flag (RFC 8671): the other
+/// peer flags (V, L, A) don't split a peer. The O flag does, because a peer's
+/// Adj-RIB-In and Adj-RIB-Out messages may need different BGP parsing
+/// contexts: ADD-PATH is negotiated per direction (RFC 7911), so path
+/// identifiers may be on the wire in one direction only.
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzz", derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -332,6 +402,7 @@ impl Hash for PeerKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.peer_address.hash(state);
         self.peer_type.get_type().hash(state);
+        self.peer_type.adj_rib_out().hash(state);
         self.rd.hash(state);
         self.asn.hash(state);
         self.bgp_id.hash(state);
@@ -341,6 +412,7 @@ impl PartialEq<Self> for PeerKey {
     fn eq(&self, other: &Self) -> bool {
         self.peer_address.eq(&other.peer_address)
             && std::mem::discriminant(&self.peer_type) == std::mem::discriminant(&other.peer_type)
+            && self.peer_type.adj_rib_out() == other.peer_type.adj_rib_out()
             && self.rd == other.rd
             && self.asn == other.asn
             && self.bgp_id == other.bgp_id
@@ -363,6 +435,15 @@ impl PeerKey {
             rd,
             asn,
             bgp_id,
+        }
+    }
+
+    /// The same key with the O flag of its peer type set to `adj_rib_out`
+    /// (unchanged for the peer types that have no O flag).
+    pub const fn with_adj_rib_out(self, adj_rib_out: bool) -> Self {
+        Self {
+            peer_type: self.peer_type.with_adj_rib_out(adj_rib_out),
+            ..self
         }
     }
 
