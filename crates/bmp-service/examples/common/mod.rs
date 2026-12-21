@@ -37,6 +37,9 @@
 //! With --api-token (or the BMP_API_TOKEN environment variable) every
 //! endpoint requires `Authorization: Bearer <token>`, or HTTP Basic auth with
 //! the token as the password (any username).
+//!
+//! Responses of 1 KiB or more are compressed when the client asks for it
+//! with `Accept-Encoding: zstd` or `gzip`.
 
 #![allow(dead_code)]
 
@@ -60,6 +63,8 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::bytes::BytesMut;
 use tokio_util::codec::{Decoder, Framed};
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
 use tracing::level_filters::LevelFilter;
 
 use netgauze_bmp_pkt::BmpMessage;
@@ -73,6 +78,9 @@ use std::os::fd::{AsRawFd, RawFd};
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 const DEFAULT_LISTEN_PORT: u16 = 33000;
+
+/// REST responses smaller than this are sent uncompressed.
+const COMPRESS_MIN_BYTES: u16 = 1024;
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -1227,6 +1235,15 @@ pub async fn start(
             }
             None => tracing::info!("REST API has no access token (see --api-token)"),
         }
+        // Outermost layer: compress every response, including errors, when the
+        // client sends `Accept-Encoding: zstd` or `gzip`. Small bodies aren't
+        // worth the framing overhead.
+        router = router.layer(
+            CompressionLayer::new()
+                .zstd(true)
+                .gzip(true)
+                .compress_when(DefaultPredicate::new().and(SizeAbove::new(COMPRESS_MIN_BYTES))),
+        );
         tokio::spawn(async move {
             if let Err(e) = axum::serve(api_listener, router).await {
                 tracing::error!("REST API server error: {e}");
