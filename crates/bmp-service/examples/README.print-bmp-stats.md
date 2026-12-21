@@ -142,6 +142,22 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:3030/locrib
 curl -u anyuser:$TOKEN               http://127.0.0.1:3030/locrib
 ```
 
+### Compression
+
+Responses of 1 KiB or more are compressed when the client asks for it with
+`Accept-Encoding`. **zstd** and **gzip** are supported. When the client accepts both,
+the server uses zstd. Clients that don't send the header get plain JSON. BMP JSON
+compresses very well, typically 20–50×, so this matters most for large `/records`
+pages.
+
+```sh
+curl --compressed -H "$AUTH" "$API/records?limit=10000"            # curl picks, decodes
+curl -H "Accept-Encoding: zstd" -H "$AUTH" "$API/records" | zstd -d # explicit zstd
+```
+
+Python `requests` and `httpx` request and decode gzip automatically. They also decode
+zstd when the `zstandard` package is installed.
+
 ### Endpoint summary
 
 | Endpoint | Method | Purpose |
