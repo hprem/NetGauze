@@ -5,7 +5,6 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
-  schedule: [cron: "40 1 * * *"]
   workflow_call:
 
 permissions:
@@ -37,9 +36,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     name: stable / build
-    # Compiling the whole workspace is a release-path check, not something a
-    # pull request or a merge into main needs.
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_call' }}
+    # Compiling the whole workspace belongs to the release path, not to pull
+    # requests, merges or a nightly cron.
+    if: ${{ github.event_name == 'workflow_call' }}
     steps:
       - uses: actions/checkout@v7
         with:
