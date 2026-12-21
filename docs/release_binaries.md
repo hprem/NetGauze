@@ -28,6 +28,11 @@ Binaries carry the commit SHA they were built from, and the script warns when
 that SHA is not the tagged commit — an artifact from `main` is not necessarily
 the code behind the tag.
 
+Pushes and pull requests no longer build these binaries, so there is no fresh
+run on `main` to pick up. Either trigger the workflow manually and pass
+`--run-id`, or just publish the release and let `release.yml` build and attach
+its own binaries.
+
 ## Cutting a full release
 
 Publishing a GitHub release runs `.github/workflows/release.yml`, which calls
