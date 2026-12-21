@@ -34,7 +34,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -78,10 +78,10 @@ struct Cli {
     quiet: bool,
 }
 
-// ── Record metadata (for /records/filter and /records/stats)
-// ──────────────────
+// ── Record metadata (for /records/filter and /records/stats) ─────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Kind {
     Ok,
     Err,
@@ -89,6 +89,8 @@ enum Kind {
 }
 
 impl Kind {
+    const ALL: [Kind; 3] = [Kind::Ok, Kind::Err, Kind::Event];
+
     const fn name(self) -> &'static str {
         match self {
             Kind::Ok => "ok",
@@ -98,7 +100,9 @@ impl Kind {
     }
 }
 
-const MESSAGE_TYPES: &[&str] = &[
+/// Record types: BMP message types, decode errors and connection events.
+/// Stored per record as an index into this table.
+const TYPES: &[&str] = &[
     "initiation",
     "termination",
     "peer_up",
@@ -107,9 +111,21 @@ const MESSAGE_TYPES: &[&str] = &[
     "route_mirroring",
     "statistics",
     "experimental",
+    "decode_error",
+    "connected",
+    "closed",
+    "connect_failed",
+    "paused",
+    "resumed",
+    "other",
 ];
+const N_TYPES: usize = TYPES.len();
 const ERR_TYPE: &str = "decode_error";
-const EVENT_TYPES: &[&str] = &["connected", "closed", "connect_failed", "paused", "resumed"];
+
+fn type_id(name: &str) -> u8 {
+    TYPES.iter().position(|t| *t == name).unwrap_or(N_TYPES - 1) as u8
+}
+
 const VIEWS: &[&str] = &[
     "loc-rib",
     "adj-rib-in-pre",
@@ -117,8 +133,11 @@ const VIEWS: &[&str] = &[
     "adj-rib-out-pre",
     "adj-rib-out-post",
 ];
+const NO_VIEW: u8 = u8::MAX;
+const NO_PEER: u32 = u32::MAX;
 
-struct Meta {
+/// What the output code knows about a new record.
+struct Info {
     kind: Kind,
     /// BMP message type, "decode_error", or the event type
     rtype: &'static str,
@@ -128,6 +147,18 @@ struct Meta {
     /// BGP peer address from the per-peer header
     peer: Option<IpAddr>,
     view: Option<&'static str>,
+}
+
+/// Per-record index entry, kept uncompressed so filters never decompress:
+/// 16 bytes. The client address is looked up by `conn`, the peer address by
+/// its index in `Buffer::peers`.
+#[derive(Clone, Copy)]
+struct Meta {
+    conn: u64,
+    peer: u32,
+    kind: Kind,
+    rtype: u8,
+    view: u8,
 }
 
 fn message_type(msg: &BmpMessage) -> (&'static str, Option<&PeerHeader>) {
@@ -201,12 +232,52 @@ fn view_of(peer_type: BmpPeerType) -> Option<&'static str> {
 
 // ── Record buffer
 // ─────────────────────────────────────────────────────────────
+//
+// Record JSON is appended to an open block. Once the block holds
+// BLOCK_BYTES it is sealed and compressed with zstd on a blocking thread, so
+// sessions never wait on compression. The newest records (the open block) stay
+// uncompressed, which keeps tail reads and long-polls cheap.
 
-struct Record {
-    seq: u64,
-    meta: Meta,
-    /// The complete record JSON, serialized once
-    json: Box<str>,
+/// Seal and compress a block once it holds this much JSON.
+const BLOCK_BYTES: usize = 1 << 20;
+const ZSTD_LEVEL: i32 = 1;
+
+enum Data {
+    /// Still being appended to (always the last block)
+    Open(Vec<u8>),
+    /// Sealed; compression pending, or skipped because it didn't help
+    Raw(Arc<[u8]>),
+    Zstd(Arc<[u8]>),
+}
+
+struct Block {
+    first_seq: u64,
+    /// End offset of each record in the uncompressed data
+    ends: Vec<u32>,
+    data: Data,
+}
+
+impl Block {
+    fn end_seq(&self) -> u64 {
+        self.first_seq + self.ends.len() as u64
+    }
+
+    fn raw_len(&self) -> usize {
+        self.ends.last().map_or(0, |e| *e as usize)
+    }
+
+    fn stored_len(&self) -> usize {
+        match &self.data {
+            Data::Open(v) => v.capacity(),
+            Data::Raw(d) | Data::Zstd(d) => d.len(),
+        }
+    }
+
+    /// Byte range of record `seq` in the uncompressed data.
+    fn range(&self, seq: u64) -> (u32, u32) {
+        let i = (seq - self.first_seq) as usize;
+        (if i == 0 { 0 } else { self.ends[i - 1] }, self.ends[i])
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -217,25 +288,68 @@ struct Count {
 
 #[derive(Default)]
 struct Buffer {
-    records: VecDeque<Arc<Record>>,
+    /// One entry per kept record; metas[0] is seq `first()`
+    metas: VecDeque<Meta>,
+    blocks: VecDeque<Block>,
     /// Sequence number of the next record
     next: u64,
     dropped: u64,
-    by_kind: BTreeMap<&'static str, Count>,
-    by_type: BTreeMap<&'static str, Count>,
+    by_kind: [Count; 3],
+    by_type: [Count; N_TYPES],
+    /// conn id -> BMP speaker address
+    clients: HashMap<u64, SocketAddr>,
+    peers: Vec<IpAddr>,
+    peer_ids: HashMap<IpAddr, u32>,
 }
 
 impl Buffer {
     /// Oldest kept sequence number (== next when empty)
     fn first(&self) -> u64 {
-        self.next - self.records.len() as u64
+        self.next - self.metas.len() as u64
+    }
+
+    fn peer_id(&mut self, ip: IpAddr) -> u32 {
+        if let Some(id) = self.peer_ids.get(&ip) {
+            return *id;
+        }
+        let id = self.peers.len() as u32;
+        self.peers.push(ip);
+        self.peer_ids.insert(ip, id);
+        id
+    }
+
+    fn memory_json(&self) -> Value {
+        let (mut raw, mut stored, mut index) = (0usize, 0usize, 0usize);
+        let (mut open, mut pending, mut compressed) = (0, 0, 0);
+        for b in &self.blocks {
+            raw += b.raw_len();
+            stored += b.stored_len();
+            index += b.ends.capacity() * size_of::<u32>();
+            match b.data {
+                Data::Open(_) => open += 1,
+                Data::Raw(_) => pending += 1,
+                Data::Zstd(_) => compressed += 1,
+            }
+        }
+        index += self.metas.capacity() * size_of::<Meta>();
+        json!({
+            "json_bytes": raw,
+            "stored_bytes": stored,
+            "index_bytes": index,
+            "ratio": if stored + index > 0 {
+                (raw as f64 / (stored + index) as f64 * 10.0).round() / 10.0
+            } else {
+                0.0
+            },
+            "blocks": { "open": open, "uncompressed": pending, "compressed": compressed },
+        })
     }
 }
 
 struct Recorder {
     run: String,
     max: Option<usize>,
-    buf: Mutex<Buffer>,
+    buf: Arc<Mutex<Buffer>>,
     /// Carries `Buffer::next`; /records?wait= waits on it.
     next_tx: watch::Sender<u64>,
 }
@@ -249,34 +363,66 @@ impl Recorder {
         Self {
             run: format!("{:016x}", h.finish()),
             max: max.map(|m| m as usize),
-            buf: Mutex::new(Buffer::default()),
+            buf: Arc::new(Mutex::new(Buffer::default())),
             next_tx: watch::channel(0).0,
         }
     }
 
     /// Append a record; the caller holds the lock and has used `buf.next` as
     /// its seq.
-    fn push(&self, buf: &mut Buffer, meta: Meta, json: String) {
+    fn push(&self, buf: &mut Buffer, info: Info, json: String) {
         let seq = buf.next;
-        for (map, key) in [
-            (&mut buf.by_kind, meta.kind.name()),
-            (&mut buf.by_type, meta.rtype),
+        if let Some(c) = info.client {
+            buf.clients.entry(info.conn).or_insert(c);
+        }
+        let meta = Meta {
+            conn: info.conn,
+            peer: info.peer.map_or(NO_PEER, |ip| buf.peer_id(ip)),
+            kind: info.kind,
+            rtype: type_id(info.rtype),
+            view: info
+                .view
+                .and_then(|v| VIEWS.iter().position(|x| *x == v))
+                .map_or(NO_VIEW, |i| i as u8),
+        };
+        for c in [
+            &mut buf.by_kind[meta.kind as usize],
+            &mut buf.by_type[meta.rtype as usize],
         ] {
-            let c = map.entry(key).or_default();
             c.total += 1;
             c.kept += 1;
         }
-        buf.records.push_back(Arc::new(Record {
-            seq,
-            meta,
-            json: json.into(),
-        }));
+        buf.metas.push_back(meta);
+
+        if !matches!(
+            buf.blocks.back(),
+            Some(Block {
+                data: Data::Open(_),
+                ..
+            })
+        ) {
+            buf.blocks.push_back(Block {
+                first_seq: seq,
+                ends: Vec::new(),
+                data: Data::Open(Vec::with_capacity(BLOCK_BYTES + BLOCK_BYTES / 8)),
+            });
+        }
+        let block = buf.blocks.back_mut().unwrap();
+        let Data::Open(data) = &mut block.data else {
+            unreachable!("the last block is open")
+        };
+        data.extend_from_slice(json.as_bytes());
+        block.ends.push(data.len() as u32);
+        if data.len() >= BLOCK_BYTES {
+            self.seal(block);
+        }
         buf.next += 1;
+
         if let Some(max) = self.max {
-            while buf.records.len() > max {
-                let old = buf.records.pop_front().unwrap();
-                buf.by_kind.get_mut(old.meta.kind.name()).unwrap().kept -= 1;
-                buf.by_type.get_mut(old.meta.rtype).unwrap().kept -= 1;
+            while buf.metas.len() > max {
+                let old = buf.metas.pop_front().unwrap();
+                buf.by_kind[old.kind as usize].kept -= 1;
+                buf.by_type[old.rtype as usize].kept -= 1;
                 if buf.dropped == 0 {
                     tracing::warn!(
                         "--max-records {max} reached: dropping the oldest records \
@@ -285,8 +431,39 @@ impl Recorder {
                 }
                 buf.dropped += 1;
             }
+            // Free blocks whose records have all been dropped.
+            let first = buf.first();
+            while buf.blocks.front().is_some_and(|b| b.end_seq() <= first) {
+                buf.blocks.pop_front();
+            }
         }
         self.next_tx.send_replace(buf.next);
+    }
+
+    /// Seal the open block and compress it in the background.
+    fn seal(&self, block: &mut Block) {
+        let Data::Open(data) = &mut block.data else {
+            return;
+        };
+        let raw: Arc<[u8]> = Arc::from(std::mem::take(data));
+        block.data = Data::Raw(raw.clone());
+        let first_seq = block.first_seq;
+        let shared = self.buf.clone();
+        tokio::task::spawn_blocking(move || {
+            let z = match zstd::bulk::compress(&raw, ZSTD_LEVEL) {
+                Ok(z) if z.len() < raw.len() => z,
+                Ok(_) => return, // incompressible: keep it raw
+                Err(e) => {
+                    tracing::warn!("record block compression failed: {e}");
+                    return;
+                }
+            };
+            let mut buf = shared.lock().unwrap();
+            // The block may have been dropped (--max-records) meanwhile.
+            if let Ok(i) = buf.blocks.binary_search_by_key(&first_seq, |b| b.first_seq) {
+                buf.blocks[i].data = Data::Zstd(z.into());
+            }
+        });
     }
 }
 
@@ -300,7 +477,7 @@ struct Printer {
 impl Printer {
     /// Print and/or record one Received line. `value` is the serialized
     /// message or error.
-    fn received(&self, session: &Session, meta: Meta, value: String) {
+    fn received(&self, session: &Session, meta: Info, value: String) {
         let key = if meta.kind == Kind::Ok { "Ok" } else { "Err" };
         let tag = serde_json::to_string(&session.addr).unwrap();
         let inner = format!("\"conn\":{},\"tag\":{tag},\"value\":{value}", session.id);
@@ -329,7 +506,7 @@ impl Printer {
 impl Handler for Printer {
     fn on_message(&self, session: &Session, msg: &BmpMessage) {
         let (rtype, ph) = message_type(msg);
-        let meta = Meta {
+        let meta = Info {
             kind: Kind::Ok,
             rtype,
             conn: session.id,
@@ -341,7 +518,7 @@ impl Handler for Printer {
     }
 
     fn on_decode_error(&self, session: &Session, err: &BmpCodecDecoderError) {
-        let meta = Meta {
+        let meta = Info {
             kind: Kind::Err,
             rtype: ERR_TYPE,
             conn: session.id,
@@ -369,7 +546,7 @@ impl Handler for Printer {
             "{{\"seq\":{seq},\"recv_time\":\"{}\",\"kind\":\"Event\",{body}}}",
             ev.time
         );
-        let meta = Meta {
+        let meta = Info {
             kind: Kind::Event,
             rtype: ev.kind,
             conn: ev.conn,
@@ -389,8 +566,9 @@ impl Handler for Printer {
             v["records"] = json!({
                 "first": buf.first(),
                 "next": buf.next,
-                "kept": buf.records.len(),
+                "kept": buf.metas.len(),
                 "dropped": buf.dropped,
+                "memory": buf.memory_json(),
             });
         }
         Some(v)
@@ -430,20 +608,58 @@ struct Filter {
     conn: Option<u64>,
     client: Option<ClientSpec>,
     peer: Option<IpAddr>,
-    view: Option<&'static str>,
+    view: Option<u8>,
+}
+
+/// A Filter translated to the compact per-record fields of one Buffer.
+struct Resolved {
+    kind: Option<Kind>,
+    rtype: Option<u8>,
+    conn: Option<u64>,
+    /// Connections whose client matches the `client` filter
+    conns: Option<HashSet<u64>>,
+    peer: Option<u32>,
+    view: Option<u8>,
+    /// A filter value never seen in this buffer (e.g. an unknown peer)
+    none: bool,
 }
 
 impl Filter {
+    fn resolve(&self, buf: &Buffer) -> Resolved {
+        let (mut kind, mut rtype) = (None, None);
+        if let Some(t) = &self.record_type {
+            match Kind::ALL.iter().find(|k| k.name() == t) {
+                Some(k) => kind = Some(*k),
+                None => rtype = Some(type_id(t)),
+            }
+        }
+        let peer = self.peer.map(|ip| buf.peer_ids.get(&ip).copied());
+        Resolved {
+            kind,
+            rtype,
+            conn: self.conn,
+            conns: self.client.map(|spec| {
+                buf.clients
+                    .iter()
+                    .filter(|(_, a)| spec.matches(**a))
+                    .map(|(c, _)| *c)
+                    .collect()
+            }),
+            peer: peer.flatten(),
+            view: self.view,
+            none: peer.is_some_and(|p| p.is_none()),
+        }
+    }
+}
+
+impl Resolved {
     fn matches(&self, m: &Meta) -> bool {
-        self.record_type
-            .as_deref()
-            .is_none_or(|t| t == m.kind.name() || t == m.rtype)
+        self.kind.is_none_or(|k| k == m.kind)
+            && self.rtype.is_none_or(|t| t == m.rtype)
             && self.conn.is_none_or(|c| c == m.conn)
-            && self
-                .client
-                .is_none_or(|spec| m.client.is_some_and(|a| spec.matches(a)))
-            && self.peer.is_none_or(|p| m.peer == Some(p))
-            && self.view.is_none_or(|v| m.view == Some(v))
+            && self.conns.as_ref().is_none_or(|s| s.contains(&m.conn))
+            && self.peer.is_none_or(|p| p == m.peer)
+            && self.view.is_none_or(|v| v == m.view)
     }
 }
 
@@ -483,12 +699,10 @@ fn parse_query(q: &HashMap<String, String>, allow_filter: bool) -> Result<Record
             }
             "record_type" => {
                 let t = v.to_ascii_lowercase();
-                let known = [Kind::Ok, Kind::Err, Kind::Event]
+                let known = Kind::ALL
                     .iter()
                     .map(|k| k.name())
-                    .chain(MESSAGE_TYPES.iter().copied())
-                    .chain([ERR_TYPE])
-                    .chain(EVENT_TYPES.iter().copied())
+                    .chain(TYPES[..N_TYPES - 1].iter().copied())
                     .collect::<Vec<_>>();
                 if !known.contains(&t.as_str()) {
                     return Err(bad_request(format!(
@@ -512,10 +726,9 @@ fn parse_query(q: &HashMap<String, String>, allow_filter: bool) -> Result<Record
             }
             "view" => {
                 let lc = v.to_ascii_lowercase();
-                out.filter.view =
-                    Some(VIEWS.iter().copied().find(|x| *x == lc).ok_or_else(|| {
-                        bad_request(format!("view={v}: expected one of {}", VIEWS.join(", ")))
-                    })?)
+                out.filter.view = Some(VIEWS.iter().position(|x| *x == lc).ok_or_else(|| {
+                    bad_request(format!("view={v}: expected one of {}", VIEWS.join(", ")))
+                })? as u8)
             }
             _ => return Err(bad_request(format!("unknown query parameter '{k}'"))),
         }
@@ -523,26 +736,112 @@ fn parse_query(q: &HashMap<String, String>, allow_filter: bool) -> Result<Record
     Ok(out)
 }
 
-/// Matching records with seq >= `since` (at most `limit`), and the seq to
-/// pass as `since` next time.
-fn collect(buf: &Buffer, since: u64, q: &RecordsQuery) -> (Vec<Arc<Record>>, u64) {
+/// The selected records of one block, taken out from under the lock.
+struct Chunk {
+    data: ChunkData,
+    /// Byte ranges of the selected records within the (uncompressed) data
+    ranges: Vec<(u32, u32)>,
+}
+
+enum ChunkData {
+    Plain(Arc<[u8]>),
+    /// Copied from the open block, rebased to start at 0
+    Copied(Vec<u8>),
+    Zstd {
+        data: Arc<[u8]>,
+        raw_len: usize,
+    },
+}
+
+/// Select matching records with seq >= `since` (at most `limit`). Returns
+/// them as chunks to be decoded outside the lock, their count, and the seq
+/// to pass as `since` next time.
+fn collect(buf: &Buffer, since: u64, q: &RecordsQuery) -> (Vec<Chunk>, usize, u64) {
     let first = buf.first();
     let start = since.max(first);
+    let filter = q.filter.resolve(buf);
     if start >= buf.next || q.limit == 0 {
-        return (Vec::new(), since.max(first));
+        return (Vec::new(), 0, start);
     }
-    let mut out = Vec::new();
-    for r in buf.records.range((start - first) as usize..) {
-        if q.filter.matches(&r.meta) {
-            out.push(r.clone());
-            if out.len() >= q.limit {
-                let next = r.seq + 1;
-                return (out, next);
-            }
+    if filter.none {
+        // Nothing can match (e.g. a peer never seen): skip everything kept.
+        return (Vec::new(), 0, buf.next);
+    }
+    let mut picked: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
+    let mut count = 0;
+    let mut bi = buf.blocks.partition_point(|b| b.end_seq() <= start);
+    let mut next = buf.next;
+    for (i, m) in buf.metas.range((start - first) as usize..).enumerate() {
+        if !filter.matches(m) {
+            continue;
+        }
+        let seq = start + i as u64;
+        while buf.blocks[bi].end_seq() <= seq {
+            bi += 1;
+        }
+        let range = buf.blocks[bi].range(seq);
+        match picked.last_mut() {
+            Some((b, ranges)) if *b == bi => ranges.push(range),
+            _ => picked.push((bi, vec![range])),
+        }
+        count += 1;
+        if count >= q.limit {
+            next = seq + 1;
+            break;
         }
     }
-    // Everything up to buf.next was scanned.
-    (out, buf.next)
+    let chunks = picked
+        .into_iter()
+        .map(|(bi, ranges)| {
+            let block = &buf.blocks[bi];
+            match &block.data {
+                Data::Open(v) => {
+                    // Copy just the span covering the selected records.
+                    let (lo, hi) = (ranges[0].0, ranges.last().unwrap().1);
+                    Chunk {
+                        data: ChunkData::Copied(v[lo as usize..hi as usize].to_vec()),
+                        ranges: ranges.iter().map(|(s, e)| (s - lo, e - lo)).collect(),
+                    }
+                }
+                Data::Raw(d) => Chunk {
+                    data: ChunkData::Plain(d.clone()),
+                    ranges,
+                },
+                Data::Zstd(d) => Chunk {
+                    data: ChunkData::Zstd {
+                        data: d.clone(),
+                        raw_len: block.raw_len(),
+                    },
+                    ranges,
+                },
+            }
+        })
+        .collect();
+    (chunks, count, next)
+}
+
+/// Decompress what's needed and join the records into `body`.
+fn append_records(body: &mut Vec<u8>, chunks: &[Chunk]) -> std::io::Result<()> {
+    let mut first = true;
+    for c in chunks {
+        let unpacked;
+        let data: &[u8] = match &c.data {
+            ChunkData::Plain(d) => d,
+            ChunkData::Copied(v) => v,
+            ChunkData::Zstd { data, raw_len } => {
+                unpacked = zstd::bulk::decompress(data, *raw_len)?;
+                &unpacked
+            }
+        };
+        for (s, e) in &c.ranges {
+            if !first {
+                body.push(b',');
+            }
+            first = false;
+            body.extend_from_slice(&data[*s as usize..*e as usize]);
+        }
+    }
+    Ok(())
 }
 
 async fn records(p: &Printer, q: HashMap<String, String>, allow_filter: bool) -> Response {
@@ -556,15 +855,15 @@ async fn records(p: &Printer, q: HashMap<String, String>, allow_filter: bool) ->
     };
     let deadline = q.wait.map(|w| tokio::time::Instant::now() + w);
     let mut since = q.since;
-    let (out, first, next, dropped) = loop {
+    let (chunks, first, next, dropped) = loop {
         let mut next_rx = rec.next_tx.subscribe();
         {
             let buf = rec.buf.lock().unwrap();
             let s = since.unwrap_or(buf.first());
-            let (out, next) = collect(&buf, s, &q);
+            let (chunks, count, next) = collect(&buf, s, &q);
             let expired = deadline.is_none_or(|d| tokio::time::Instant::now() >= d);
-            if !out.is_empty() || expired {
-                break (out, buf.first(), next, buf.dropped);
+            if count > 0 || expired {
+                break (chunks, buf.first(), next, buf.dropped);
             }
             // Nothing matched yet: resume the scan where this one stopped.
             since = Some(next);
@@ -573,7 +872,7 @@ async fn records(p: &Printer, q: HashMap<String, String>, allow_filter: bool) ->
         let _ = tokio::time::timeout_at(deadline.unwrap(), next_rx.changed()).await;
     };
 
-    let mut body = format!(
+    let mut head = format!(
         "{{\"run\":\"{}\",\"first\":{first},\"next\":{next},\"dropped\":{dropped}",
         rec.run
     );
@@ -581,17 +880,27 @@ async fn records(p: &Printer, q: HashMap<String, String>, allow_filter: bool) ->
     if let Some(s) = q.since
         && s < first
     {
-        body.push_str(&format!(",\"missed\":{}", first - s));
+        head.push_str(&format!(",\"missed\":{}", first - s));
     }
-    body.push_str(",\"records\":[");
-    for (i, r) in out.iter().enumerate() {
-        if i > 0 {
-            body.push(',');
-        }
-        body.push_str(&r.json);
+    head.push_str(",\"records\":[");
+    // Decompression can take a while for a sparse filter over many blocks:
+    // keep it off the async workers.
+    let body = tokio::task::spawn_blocking(move || {
+        let mut body = head.into_bytes();
+        append_records(&mut body, &chunks)?;
+        body.extend_from_slice(b"]}");
+        Ok::<_, std::io::Error>(body)
+    })
+    .await;
+    match body {
+        Ok(Ok(body)) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Ok(Err(e)) => ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("record decompression failed: {e}"),
+        )
+        .into_response(),
+        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-    body.push_str("]}");
-    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 async fn api_records(
@@ -614,8 +923,10 @@ async fn api_records_stats(State(p): State<Shared>) -> Response {
         Err(e) => return e.into_response(),
     };
     let buf = rec.buf.lock().unwrap();
-    let counts = |m: &BTreeMap<&'static str, Count>| -> Value {
-        m.iter()
+    let counts = |names: &mut dyn Iterator<Item = &'static str>, c: &[Count]| -> Value {
+        names
+            .zip(c)
+            .filter(|(_, c)| c.total > 0)
             .map(|(k, c)| {
                 (
                     k.to_string(),
@@ -629,11 +940,12 @@ async fn api_records_stats(State(p): State<Shared>) -> Response {
         "run": rec.run,
         "first": buf.first(),
         "next": buf.next,
-        "kept": buf.records.len(),
+        "kept": buf.metas.len(),
         "dropped": buf.dropped,
         "max_records": rec.max,
-        "by_kind": counts(&buf.by_kind),
-        "by_type": counts(&buf.by_type),
+        "by_kind": counts(&mut Kind::ALL.iter().map(|k| k.name()), &buf.by_kind),
+        "by_type": counts(&mut TYPES.iter().copied(), &buf.by_type),
+        "memory": buf.memory_json(),
     }))
     .into_response()
 }
