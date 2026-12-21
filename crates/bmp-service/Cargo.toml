@@ -43,6 +43,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter"]}
 tracing-test = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true, features = ["compression-zstd", "compression-gzip"] }
+zstd = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
 clap = { workspace = true, features = ["derive"] }

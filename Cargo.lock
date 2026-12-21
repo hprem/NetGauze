@@ -2937,6 +2937,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
+ "zstd",
 ]
 
 [[package]]
