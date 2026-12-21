@@ -1,7 +1,9 @@
 name: BMP examples
 
 # Build the print-bmp and print-bmp-stats example binaries and publish them as
-# workflow artifacts.
+# workflow artifacts, on demand and when a release calls this workflow. Pull
+# requests and pushes to main no longer build them: the binaries are release
+# artifacts, not a per-commit check.
 #
 # The build runs on ubuntu-24.04, the latest Ubuntu LTS, and is verified by
 # running the published binaries inside an ubuntu:24.04 container, so the
@@ -16,10 +18,6 @@ name: BMP examples
 # callable so the release run builds the binaries inside that same run.
 
 on:
-  push:
-    branches: ["main"]
-  pull_request:
-    branches: ["main"]
   workflow_dispatch:
   workflow_call:
 
