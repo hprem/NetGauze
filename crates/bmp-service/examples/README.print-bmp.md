@@ -67,8 +67,19 @@ print-bmp --record --max-records 1000000 --quiet \
 | `--quiet` | off | Don't write `Received:` / `Event:` lines to stdout. |
 | `--log-level <LEVEL>` | `info` | Level for the tracing logs on **stderr**: `off`, `error`, `warn`, `info`, `debug`, `trace`. |
 
-> **Memory:** a record holds the full JSON of a message. At scale (millions of routes per
-> session) this means many GB, so use `--max-records` for large runs.
+> **Memory:** records are stored compressed.
+>
+> - **Compression:** record JSON is appended to a block. Once a block holds 1 MiB, it is
+>   compressed with zstd on a background thread, so the BMP sessions never wait on it.
+> - **Newest records stay uncompressed:** they are in the open block, so reads of recent
+>   records and `wait` long-polls never decompress anything.
+> - **Filters scan a small index:** each record also keeps an uncompressed entry of
+>   about 20 bytes (connection, peer, type and view), so `/records/filter` decompresses
+>   only the blocks that contain a match.
+> - **Typical saving:** BMP JSON usually shrinks 10–50×. `/records/stats` and `/status`
+>   report the actual sizes under `memory`.
+> - **`--max-records`** is still the cap. A block's memory is freed once all of its
+>   records have been dropped.
 
 ## Output (stdout)
 
@@ -224,7 +235,8 @@ Everything except the `/records*` and `/mark` endpoints is shared with print-bmp
   "slots": {"connected": 2, "dialing": 0, "waiting": 0},
   "details": {
     "record": true, "quiet": false, "run": "4bb69d5beea30b24", "max_records": 1000000,
-    "records": {"first": 0, "next": 170, "kept": 170, "dropped": 0}
+    "records": {"first": 0, "next": 170, "kept": 170, "dropped": 0,
+                "memory": {"json_bytes": 81234, "stored_bytes": 1179648, "...": "..."}}
   }
 }
 ```
@@ -417,9 +429,19 @@ Counts per record kind and per type. `total` counts everything recorded since st
   "by_kind": {"event": {"total": 3, "kept": 0, "dropped": 3},
               "ok":    {"total": 167, "kept": 20, "dropped": 147}},
   "by_type": {"connected": {...}, "initiation": {...}, "paused": {...},
-              "resumed": {...}, "route_monitoring": {"total": 166, "kept": 20, "dropped": 146}}
+              "resumed": {...}, "route_monitoring": {"total": 166, "kept": 20, "dropped": 146}},
+  "memory": {"json_bytes": 14169288, "stored_bytes": 1389164, "index_bytes": 745472,
+             "ratio": 6.6, "blocks": {"open": 1, "uncompressed": 0, "compressed": 13}}
 }
 ```
+
+| `memory` field | Meaning |
+|---|---|
+| `json_bytes` | Size of the kept blocks' record JSON before compression. |
+| `stored_bytes` | Memory actually used by the blocks, including the open block's 1 MiB buffer. |
+| `index_bytes` | Memory used by the per-record index. |
+| `ratio` | `json_bytes / (stored_bytes + index_bytes)`. It starts low, because the open block and index are a fixed overhead, and grows with volume. |
+| `blocks` | `open`: being filled (at most 1); `uncompressed`: sealed and waiting for compression, or not worth compressing; `compressed`: zstd. |
 
 #### `GET /mark`
 
