@@ -37,6 +37,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     name: stable / build
+    # Compiling the whole workspace is a release-path check, not something a
+    # pull request or a merge into main needs.
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_call' }}
     steps:
       - uses: actions/checkout@v7
         with:
