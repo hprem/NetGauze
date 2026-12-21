@@ -27,6 +27,16 @@
 //!   GET|POST  /clear/client/<ip>[:<port>]
 //!   GET|POST  /clear/conn_id/<id>
 //!   GET|POST  /reconnect/client/<ip>[:<port>]
+//!   GET       /status/conn_id/<id>
+//!   GET       /status/client/<ip>[:<port>]
+//!   GET|POST  /pause/conn_id/<id>
+//!   GET|POST  /pause/client/<ip>[:<port>]
+//!   GET|POST  /resume/conn_id/<id>
+//!   GET|POST  /resume/client/<ip>[:<port>]
+//!
+//! With --api-token (or the BMP_API_TOKEN environment variable) every
+//! endpoint requires `Authorization: Bearer <token>`, or HTTP Basic auth with
+//! the token as the password (any username).
 
 #![allow(dead_code)]
 
@@ -37,14 +47,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::bytes::BytesMut;
 use tokio_util::codec::{Decoder, Framed};
@@ -106,6 +118,13 @@ pub struct CommonArgs {
     #[arg(long, default_value_t = 3030, requires = "api_addr")]
     pub api_port: u16,
 
+    /// Require this access token on every REST API request, as
+    /// `Authorization: Bearer TOKEN` or HTTP Basic auth with TOKEN as the
+    /// password. Falls back to the BMP_API_TOKEN environment variable, which
+    /// keeps the token out of the process list.
+    #[arg(long, value_name = "TOKEN", requires = "api_addr")]
+    pub api_token: Option<String>,
+
     /// Log level for tracing output on stderr: off, error, warn, info, debug,
     /// trace
     #[arg(long, default_value = "info")]
@@ -141,17 +160,45 @@ pub trait Handler: Send + Sync + 'static {
     /// Called after the session is closed, for whatever reason.
     fn on_close(&self, _session: &Session) {}
 
+    /// Called for every connection event, after it is printed per [`EventOut`].
+    fn on_event(&self, _event: &Event) {}
+
     /// Example-specific fields for /status, reported under "details".
     fn status(&self) -> Option<Value> {
         None
     }
 }
 
-/// Where `Event:` lines go.
+/// Where `Event:` lines go. With `Handler`, nothing is printed here and the
+/// handler's [`Handler::on_event`] does its own output.
 #[derive(Clone, Copy)]
 pub enum EventOut {
     Stdout,
     Stderr,
+    Handler,
+}
+
+/// A connection event: connected, closed, connect_failed, paused, resumed.
+pub struct Event {
+    pub conn: u64,
+    pub kind: &'static str,
+    /// The BMP speaker's address (the dial target for connect_failed)
+    pub remote: Option<SocketAddr>,
+    pub time: String,
+    /// Extra fields, in output order, after "conn" and "type"
+    pub fields: Vec<(&'static str, Value)>,
+}
+
+impl Event {
+    /// `"conn":1,"type":"closed",...` without braces or "time", so callers
+    /// can add their own fields around it.
+    pub fn body(&self) -> String {
+        let mut out = format!("\"conn\":{},\"type\":{}", self.conn, json!(self.kind));
+        for (k, v) in &self.fields {
+            out.push_str(&format!(",{}:{}", json!(k), v));
+        }
+        out
+    }
 }
 
 // ── Shared state
@@ -169,6 +216,9 @@ struct ConnEntry {
     fd: RawFd,
     /// Taken and fired by /clear to close the session locally.
     close_tx: Option<oneshot::Sender<()>>,
+    /// true while /pause is in effect: the session stops reading the socket.
+    pause: watch::Sender<bool>,
+    paused_since: Option<String>,
     /// Written only by the session's own task, so no contention.
     messages: Arc<AtomicU64>,
     connected_at: String,
@@ -223,24 +273,35 @@ impl App {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Print `Event: {...}` with keys in the given order, followed by "time".
-    fn emit_event(&self, fields: &[(&str, Value)]) {
-        let mut out = String::from("{");
-        for (k, v) in fields {
-            out.push_str(&format!("{}:{},", json!(k), v));
-        }
-        out.push_str(&format!("\"time\":{}}}", json!(now())));
+    /// Print `Event: {...}` (per `self.events`) and pass it to the handler.
+    fn emit_event(
+        &self,
+        conn: u64,
+        kind: &'static str,
+        remote: Option<SocketAddr>,
+        fields: Vec<(&'static str, Value)>,
+    ) {
+        let ev = Event {
+            conn,
+            kind,
+            remote,
+            time: now(),
+            fields,
+        };
+        let line = || format!("Event: {{{},\"time\":{}}}", ev.body(), json!(ev.time));
         match self.events {
-            EventOut::Stdout => println!("Event: {out}"),
-            EventOut::Stderr => eprintln!("Event: {out}"),
+            EventOut::Stdout => println!("{}", line()),
+            EventOut::Stderr => eprintln!("{}", line()),
+            EventOut::Handler => {}
         }
+        self.handler.on_event(&ev);
     }
 }
 
 // ── Helpers
 // ───────────────────────────────────────────────────────────────────
 
-fn now() -> String {
+pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
@@ -400,6 +461,7 @@ async fn run_session(app: Arc<App>, id: u64, stream: TcpStream, slot: Option<usi
         .peer_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let (close_tx, mut close_rx) = oneshot::channel::<()>();
+    let (pause_tx, mut pause_rx) = watch::channel(false);
     let messages = Arc::new(AtomicU64::new(0));
     app.conns.lock().unwrap().insert(
         id,
@@ -410,17 +472,22 @@ async fn run_session(app: Arc<App>, id: u64, stream: TcpStream, slot: Option<usi
             #[cfg(unix)]
             fd: stream.as_raw_fd(),
             close_tx: Some(close_tx),
+            pause: pause_tx,
+            paused_since: None,
             messages: messages.clone(),
             connected_at: now(),
         },
     );
     app.counters.connections.fetch_add(1, Ordering::Relaxed);
-    app.emit_event(&[
-        ("conn", json!(id)),
-        ("type", json!("connected")),
-        ("local", json!(local.to_string())),
-        ("remote", json!(remote.to_string())),
-    ]);
+    app.emit_event(
+        id,
+        "connected",
+        Some(remote),
+        vec![
+            ("local", json!(local.to_string())),
+            ("remote", json!(remote.to_string())),
+        ],
+    );
 
     let session = Session {
         id,
@@ -428,9 +495,14 @@ async fn run_session(app: Arc<App>, id: u64, stream: TcpStream, slot: Option<usi
     };
     let mut framed = Framed::new(stream, SessionCodec::default());
     let (by, reason) = loop {
+        // While paused, stop polling the socket: the kernel receive buffer
+        // fills and TCP flow control pushes back on the speaker.
+        let paused = *pause_rx.borrow_and_update();
         tokio::select! {
             _ = &mut close_rx => break ("local", "api_clear".to_string()),
-            item = framed.next() => match item {
+            // The sender lives in the registry entry until we remove it below.
+            _ = pause_rx.changed() => continue,
+            item = framed.next(), if !paused => match item {
                 None => break ("peer", "eof".to_string()),
                 Some(Ok(Ok(msg))) => {
                     messages.fetch_add(1, Ordering::Relaxed);
@@ -470,12 +542,12 @@ async fn run_session(app: Arc<App>, id: u64, stream: TcpStream, slot: Option<usi
     }
     drop(framed);
     app.handler.on_close(&session);
-    app.emit_event(&[
-        ("conn", json!(id)),
-        ("type", json!("closed")),
-        ("by", json!(by)),
-        ("reason", json!(reason)),
-    ]);
+    app.emit_event(
+        id,
+        "closed",
+        Some(remote),
+        vec![("by", json!(by)), ("reason", json!(reason))],
+    );
 }
 
 async fn accept_loop(app: Arc<App>, listener: TcpListener) -> io::Result<()> {
@@ -514,13 +586,16 @@ async fn run_slot(app: Arc<App>, idx: usize) {
                 app.counters
                     .connect_failures
                     .fetch_add(1, Ordering::Relaxed);
-                app.emit_event(&[
-                    ("conn", json!(id)),
-                    ("type", json!("connect_failed")),
-                    ("local", json!(slot.source.to_string())),
-                    ("remote", json!(slot.target.to_string())),
-                    ("error", json!(io_error_name(&e))),
-                ]);
+                app.emit_event(
+                    id,
+                    "connect_failed",
+                    Some(slot.target),
+                    vec![
+                        ("local", json!(slot.source.to_string())),
+                        ("remote", json!(slot.target.to_string())),
+                        ("error", json!(io_error_name(&e))),
+                    ],
+                );
             }
         }
         *slot.state.lock().unwrap() = SlotState::Waiting;
@@ -550,7 +625,11 @@ fn conn_json(app: &App, id: u64, c: &ConnEntry) -> Value {
         "remote": c.remote.to_string(),
         "connected_at": c.connected_at,
         "messages": c.messages.load(Ordering::Relaxed),
+        "state": if *c.pause.borrow() { "paused" } else { "running" },
     });
+    if let Some(since) = &c.paused_since {
+        v["paused_since"] = json!(since);
+    }
     if let Some(slot) = c.slot.map(|i| &app.slots[i]) {
         v["target"] = json!(slot.target.to_string());
         v["session"] = json!(slot.session);
@@ -559,8 +638,9 @@ fn conn_json(app: &App, id: u64, c: &ConnEntry) -> Value {
 }
 
 async fn api_status(State(app): State<Arc<App>>) -> Json<Value> {
-    let (active, live_messages) = {
+    let (active, paused, live_messages) = {
         let conns = app.conns.lock().unwrap();
+        let paused = conns.values().filter(|c| *c.pause.borrow()).count();
         let live: u64 = conns
             .values()
             .map(|c| c.messages.load(Ordering::Relaxed))
@@ -568,6 +648,7 @@ async fn api_status(State(app): State<Arc<App>>) -> Json<Value> {
         // Read under the lock: run_session folds counts in under it too.
         (
             conns.len(),
+            paused,
             live + app.counters.closed_messages.load(Ordering::Relaxed),
         )
     };
@@ -582,6 +663,7 @@ async fn api_status(State(app): State<Arc<App>>) -> Json<Value> {
         "api": app.api.map(|a| a.to_string()),
         "connections": {
             "active": active,
+            "paused": paused,
             "total": c.connections.load(Ordering::Relaxed),
             "closed": c.closed.load(Ordering::Relaxed),
             "connect_failures": c.connect_failures.load(Ordering::Relaxed),
@@ -601,11 +683,7 @@ async fn api_status(State(app): State<Arc<App>>) -> Json<Value> {
         }
         let mut slots = HashMap::<&str, u64>::new();
         for s in &app.slots {
-            let k = match *s.state.lock().unwrap() {
-                SlotState::Dialing => "dialing",
-                SlotState::Connected(_) => "connected",
-                SlotState::Waiting => "waiting",
-            };
+            let k = slot_state_name(*s.state.lock().unwrap());
             *slots.entry(k).or_default() += 1;
         }
         v["targets"] = json!(targets);
@@ -647,13 +725,13 @@ fn tcp_info_for(app: &App, id: u64, c: &ConnEntry) -> Value {
 /// `<ip>` or `<ip>:<port>` from a /client/ path segment. IPv6 with a port
 /// must be bracketed: `[2001:db8::1]:33010`; `[2001:db8::1]` is also accepted.
 #[derive(Clone, Copy)]
-struct ClientSpec {
+pub struct ClientSpec {
     ip: IpAddr,
     port: Option<u16>,
 }
 
 impl ClientSpec {
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         if let Ok(sa) = s.parse::<SocketAddr>() {
             return Some(Self {
                 ip: sa.ip(),
@@ -669,7 +747,7 @@ impl ClientSpec {
             .map(|ip| Self { ip, port: None })
     }
 
-    fn matches(&self, addr: SocketAddr) -> bool {
+    pub fn matches(&self, addr: SocketAddr) -> bool {
         addr.ip() == self.ip && self.port.is_none_or(|p| p == addr.port())
     }
 }
@@ -812,9 +890,230 @@ async fn api_reconnect_client(
     (StatusCode::OK, Json(json!(out)))
 }
 
+fn slot_state_name(s: SlotState) -> &'static str {
+    match s {
+        SlotState::Dialing => "dialing",
+        SlotState::Connected(_) => "connected",
+        SlotState::Waiting => "waiting",
+    }
+}
+
+/// Status of one live connection: conn_json, including "state"
+/// (running/paused).
+async fn api_status_id(State(app): State<Arc<App>>, Path(id): Path<u64>) -> ApiResult {
+    let conns = app.conns.lock().unwrap();
+    match conns.get(&id) {
+        Some(c) => (StatusCode::OK, Json(conn_json(&app, id, c))),
+        None => api_error(
+            StatusCode::NOT_FOUND,
+            format!("no live session with conn id {id}"),
+        ),
+    }
+}
+
+/// Status of the live connections from `<ip>[:<port>]` and, in connect mode,
+/// of the matching --connect slots (so a closed or redialing target shows up).
+async fn api_status_client(State(app): State<Arc<App>>, Path(client): Path<String>) -> ApiResult {
+    let spec = match parse_client(&client) {
+        Ok(spec) => spec,
+        Err(e) => return e,
+    };
+    let sessions: Vec<_> = {
+        let conns = app.conns.lock().unwrap();
+        let mut ids: Vec<_> = conns
+            .iter()
+            .filter(|(_, c)| spec.matches(c.remote))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids.iter()
+            .map(|id| conn_json(&app, *id, &conns[id]))
+            .collect()
+    };
+    let slots: Vec<_> = app
+        .slots
+        .iter()
+        .filter(|s| spec.matches(s.target))
+        .map(|s| {
+            let st = *s.state.lock().unwrap();
+            let mut v = json!({
+                "target": s.target.to_string(),
+                "session": s.session,
+                "state": slot_state_name(st),
+            });
+            if let SlotState::Connected(id) = st {
+                v["conn"] = json!(id);
+            }
+            v
+        })
+        .collect();
+    if sessions.is_empty() && slots.is_empty() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("no live session or --connect target matching {spec}"),
+        );
+    }
+    let mut v = json!({ "client": spec.to_string(), "sessions": sessions });
+    if !app.slots.is_empty() {
+        v["slots"] = json!(slots);
+    }
+    (StatusCode::OK, Json(v))
+}
+
+/// Pause (stop reading) or resume every live session matching `pred`.
+fn pause_where(app: &App, pause: bool, pred: impl Fn(u64, &ConnEntry) -> bool) -> ApiResult {
+    let mut out = Vec::new();
+    let mut changed = Vec::new();
+    {
+        let mut conns = app.conns.lock().unwrap();
+        for (id, c) in conns.iter_mut() {
+            if !pred(*id, c) {
+                continue;
+            }
+            let result = if *c.pause.borrow() == pause {
+                if pause {
+                    "already paused"
+                } else {
+                    "already running"
+                }
+            } else {
+                c.pause.send_replace(pause);
+                c.paused_since = pause.then(now);
+                changed.push((*id, c.remote));
+                if pause { "paused" } else { "resumed" }
+            };
+            out.push((
+                *id,
+                json!({ "conn": id, "remote": c.remote.to_string(), "result": result }),
+            ));
+        }
+    }
+    if out.is_empty() {
+        return api_error(StatusCode::NOT_FOUND, "no matching live session");
+    }
+    changed.sort_unstable();
+    for (id, remote) in changed {
+        app.emit_event(
+            id,
+            if pause { "paused" } else { "resumed" },
+            Some(remote),
+            vec![("remote", json!(remote.to_string()))],
+        );
+    }
+    out.sort_unstable_by_key(|(id, _)| *id);
+    (
+        StatusCode::OK,
+        Json(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>())),
+    )
+}
+
+async fn api_pause_client(State(app): State<Arc<App>>, Path(client): Path<String>) -> ApiResult {
+    match parse_client(&client) {
+        Ok(spec) => pause_where(&app, true, |_, c| spec.matches(c.remote)),
+        Err(e) => e,
+    }
+}
+
+async fn api_pause_id(State(app): State<Arc<App>>, Path(id): Path<u64>) -> ApiResult {
+    pause_where(&app, true, |cid, _| cid == id)
+}
+
+async fn api_resume_client(State(app): State<Arc<App>>, Path(client): Path<String>) -> ApiResult {
+    match parse_client(&client) {
+        Ok(spec) => pause_where(&app, false, |_, c| spec.matches(c.remote)),
+        Err(e) => e,
+    }
+}
+
+async fn api_resume_id(State(app): State<Arc<App>>, Path(id): Path<u64>) -> ApiResult {
+    pause_where(&app, false, |cid, _| cid == id)
+}
+
+// ── REST API auth
+// ─────────────────────────────────────────────────────────────
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.trim_end_matches('=').bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Compare without an early exit on the first differing byte.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    let Some((scheme, cred)) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.trim().split_once(' '))
+    else {
+        return false;
+    };
+    let cred = cred.trim();
+    if scheme.eq_ignore_ascii_case("bearer") {
+        ct_eq(cred.as_bytes(), token.as_bytes())
+    } else if scheme.eq_ignore_ascii_case("basic") {
+        base64_decode(cred)
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .and_then(|up| {
+                up.split_once(':')
+                    .map(|(_, p)| ct_eq(p.as_bytes(), token.as_bytes()))
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
+
+async fn require_token(State(token): State<Arc<str>>, req: Request, next: Next) -> Response {
+    if authorized(req.headers(), &token) {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Basic realm=\"bmp\"")],
+        Json(json!({ "error": "missing or invalid access token" })),
+    )
+        .into_response()
+}
+
 fn api_router(app: Arc<App>) -> Router {
     Router::new()
         .route("/status", get(api_status))
+        .route("/status/conn_id/{id}", get(api_status_id))
+        .route("/status/client/{client}", get(api_status_client))
+        .route(
+            "/pause/client/{client}",
+            get(api_pause_client).post(api_pause_client),
+        )
+        .route("/pause/conn_id/{id}", get(api_pause_id).post(api_pause_id))
+        .route(
+            "/resume/client/{client}",
+            get(api_resume_client).post(api_resume_client),
+        )
+        .route(
+            "/resume/conn_id/{id}",
+            get(api_resume_id).post(api_resume_id),
+        )
         .route("/sessions", get(api_sessions))
         .route("/tcp_info/client/{client}", get(api_tcp_info_client))
         .route("/tcp_info/conn_id/{id}", get(api_tcp_info_id))
@@ -912,7 +1211,22 @@ pub async fn start(
     if let Some(api_socket) = api {
         let api_listener = TcpListener::bind(api_socket).await?;
         tracing::info!("REST API listening on {api_socket}");
-        let router = api_router(app.clone()).merge(extra_routes);
+        let mut router = api_router(app.clone()).merge(extra_routes);
+        let token = args
+            .api_token
+            .clone()
+            .or_else(|| std::env::var("BMP_API_TOKEN").ok())
+            .filter(|t| !t.is_empty());
+        match token {
+            Some(t) => {
+                router = router.layer(middleware::from_fn_with_state(
+                    Arc::<str>::from(t),
+                    require_token,
+                ));
+                tracing::info!("REST API requires an access token");
+            }
+            None => tracing::info!("REST API has no access token (see --api-token)"),
+        }
         tokio::spawn(async move {
             if let Err(e) = axum::serve(api_listener, router).await {
                 tracing::error!("REST API server error: {e}");
