@@ -168,10 +168,15 @@ impl Stats {
             .collect()
     }
 
-    fn print(&self) {
-        let active = self.active_keys();
+    /// Print the table for active peers, or with `title` (the final table at
+    /// shutdown) for every peer seen, since sessions are closing by then.
+    fn print(&self, title: Option<&str>) {
+        let active = match title {
+            None => self.active_keys(),
+            Some(_) => self.peers.keys().copied().collect(),
+        };
         if active.is_empty() {
-            println!("=== BMP Stats (no active peers) ===");
+            println!("=== {} (no peers) ===", title.unwrap_or("BMP Stats"));
             return;
         }
 
@@ -222,7 +227,7 @@ impl Stats {
         );
         let separator = "-".repeat(header.len());
 
-        println!("=== BMP Stats ===");
+        println!("=== {} ===", title.unwrap_or("BMP Stats"));
         println!("{section_header}");
         println!("{header}");
         println!("{separator}");
@@ -601,7 +606,7 @@ async fn main() -> Result<(), BoxError> {
         loop {
             ticker.tick().await;
             let s = stats_printer.lock().unwrap();
-            s.print();
+            s.print(None);
             if let Some(target) = watch_count
                 && s.any_peer_reached(&watch_counters, target)
             {
@@ -621,12 +626,12 @@ async fn main() -> Result<(), BoxError> {
         .with_state(stats.clone());
 
     let handler = Arc::new(StatsHandler {
-        stats,
+        stats: stats.clone(),
         interval: cli.interval,
         watch: cli.watch.clone(),
         count: cli.count,
     });
-    let server = common::start(
+    let mut server = common::start(
         "print-bmp-stats",
         &cli.common,
         handler,
@@ -635,9 +640,15 @@ async fn main() -> Result<(), BoxError> {
     )
     .await?;
 
+    let stop = server.shutdown_token();
     tokio::select! {
         _ = done.notified() => {},
-        r = server => r??,
+        _ = stop.cancelled() => {
+            // POST /shutdown or a signal: final table, then close cleanly.
+            stats.lock().unwrap().print(Some("BMP Stats (final, shutting down)"));
+            server.wait().await?;
+        }
+        r = server.wait() => r?,
     }
     Ok(())
 }

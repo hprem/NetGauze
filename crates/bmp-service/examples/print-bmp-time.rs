@@ -469,9 +469,7 @@ async fn main() -> Result<(), BoxError> {
         cli.watch,
     )));
 
-    // Keep the server task alive for the life of main (dropping a JoinHandle
-    // does not cancel the task).
-    let _server = common::start(
+    let mut server = common::start(
         "print-bmp-time",
         &cli.common,
         Arc::new(TimeHandler {
@@ -482,130 +480,154 @@ async fn main() -> Result<(), BoxError> {
     )
     .await?;
 
-    // Phase 1: Wait for expected number of connections
-    eprintln!("Waiting for {expected_connections} BMP connection(s)...");
-    loop {
-        let count = state.lock().unwrap().active_peer_count();
-        if count >= expected_connections {
-            break;
+    // Phases 1-4 run until done, or until POST /shutdown or a signal.
+    let stop = server.shutdown_token();
+    let measure = async {
+        // Phase 1: Wait for expected number of connections
+        eprintln!("Waiting for {expected_connections} BMP connection(s)...");
+        loop {
+            let count = state.lock().unwrap().active_peer_count();
+            if count >= expected_connections {
+                break;
+            }
+            eprintln!("  {count}/{expected_connections} connected");
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        eprintln!("  {count}/{expected_connections} connected");
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    eprintln!("  {expected_connections}/{expected_connections} connected");
+        eprintln!("  {expected_connections}/{expected_connections} connected");
 
-    // Phase 2: Start the clock — either via prompt or automatically
-    if cli.prompt {
-        eprintln!("\nPress Enter to start measuring...");
-        tokio::task::spawn_blocking(|| {
-            let stdin = std::io::stdin();
-            let mut line = String::new();
-            stdin.lock().read_line(&mut line).ok();
-        })
-        .await
-        .ok();
+        // Phase 2: Start the clock — either via prompt or automatically
+        if cli.prompt {
+            eprintln!("\nPress Enter to start measuring...");
+            tokio::task::spawn_blocking(|| {
+                let stdin = std::io::stdin();
+                let mut line = String::new();
+                stdin.lock().read_line(&mut line).ok();
+            })
+            .await
+            .ok();
 
-        let mut s = state.lock().unwrap();
-        s.start_measuring();
-        eprintln!(
-            "Measuring started — waiting for {target_prefixes} prefixes on {} peer(s)...\n",
-            s.measuring_peers.len()
-        );
-    } else {
-        // Auto-start fired from inside record_message when the Nth connection
-        // arrived. By the time the Phase 1 loop exits, start_time is already
-        // set.
-        let s = state.lock().unwrap();
-        eprintln!(
-            "Measuring started automatically — waiting for {target_prefixes} prefixes on {} peer(s)...\n",
-            s.measuring_peers.len()
-        );
-    }
+            let mut s = state.lock().unwrap();
+            s.start_measuring();
+            eprintln!(
+                "Measuring started — waiting for {target_prefixes} prefixes on {} peer(s)...\n",
+                s.measuring_peers.len()
+            );
+        } else {
+            // Auto-start fired from inside record_message when the Nth
+            // connection arrived. By the time the Phase 1 loop exits,
+            // start_time is already set.
+            let s = state.lock().unwrap();
+            eprintln!(
+                "Measuring started automatically — waiting for {target_prefixes} prefixes on {} peer(s)...\n",
+                s.measuring_peers.len()
+            );
+        }
 
-    // Phase 4: Poll until every measuring peer reaches the target.
-    // Print a progress table each tick if --interval was given; otherwise wait
-    // silently. A fast 100 ms done-check runs in parallel so the loop exits
-    // immediately when all peers finish, without waiting for the next
-    // print-interval tick.
-    match cli.interval {
-        Some(secs) => {
-            let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(secs));
-            ticker.tick().await; // skip the immediate first tick
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        let s = state.lock().unwrap();
-                        s.print_progress();
-                        if s.all_done() {
-                            break;
-                        }
-                    }
-                    _ = async {
-                        loop {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            if state.lock().unwrap().all_done() {
+        // Phase 4: Poll until every measuring peer reaches the target.
+        // Print a progress table each tick if --interval was given; otherwise
+        // wait silently. A fast 100 ms done-check runs in parallel so the loop
+        // exits immediately when all peers finish, without waiting for the next
+        // print-interval tick.
+        match cli.interval {
+            Some(secs) => {
+                let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(secs));
+                ticker.tick().await; // skip the immediate first tick
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            let s = state.lock().unwrap();
+                            s.print_progress();
+                            if s.all_done() {
                                 break;
                             }
                         }
-                    } => break,
+                        _ = async {
+                            loop {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                if state.lock().unwrap().all_done() {
+                                    break;
+                                }
+                            }
+                        } => break,
+                    }
                 }
             }
+            None => loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if state.lock().unwrap().all_done() {
+                    break;
+                }
+            },
         }
-        None => loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if state.lock().unwrap().all_done() {
-                break;
-            }
-        },
-    }
+    };
+    let interrupted = tokio::select! {
+        _ = measure => false,
+        _ = stop.cancelled() => true,
+    };
 
     // Phase 5: Print the final results table to stdout
-    let s = state.lock().unwrap();
-    let col_ip = 16;
-    let col_n = 12;
-    let col_t = 12;
+    {
+        let s = state.lock().unwrap();
+        let col_ip = 16;
+        let col_n = 12;
+        let col_t = 12;
 
-    println!("\n=== Results (target: {target_prefixes} prefixes) ===");
-    let header = format!(
-        "{:<col_ip$} {:<col_ip$} {:>col_n$} {:>col_t$}",
-        "Local", "Remote", "Prefixes", "Time (s)"
-    );
-    println!("{header}");
-    println!("{}", "-".repeat(header.len()));
-
-    let mut results: Vec<(&PeerKey, &PeerTiming)> = s
-        .measuring_peers
-        .iter()
-        .filter_map(|k| s.peers.get(k).map(|t| (k, t)))
-        .collect();
-    results.sort_by_key(|(_, t)| t.reached_at.unwrap_or(Duration::MAX));
-
-    for ((local_ip, remote_ip), timing) in &results {
-        let time_str = timing
-            .reached_at
-            .map(|d| format!("{:.3}", d.as_secs_f64()))
-            .unwrap_or_else(|| "N/A".to_string());
         println!(
-            "{:<col_ip$} {:<col_ip$} {:>col_n$} {:>col_t$}",
-            local_ip.to_string(),
-            remote_ip.to_string(),
-            timing.since_start(),
-            time_str,
+            "\n=== Results (target: {target_prefixes} prefixes){} ===",
+            if interrupted {
+                ", interrupted by shutdown"
+            } else {
+                ""
+            }
         );
-    }
-
-    let reached: Vec<Duration> = results.iter().filter_map(|(_, t)| t.reached_at).collect();
-    if !reached.is_empty() {
-        let avg = reached.iter().sum::<Duration>() / reached.len() as u32;
+        let header = format!(
+            "{:<col_ip$} {:<col_ip$} {:>col_n$} {:>col_t$}",
+            "Local", "Remote", "Prefixes", "Time (s)"
+        );
+        println!("{header}");
         println!("{}", "-".repeat(header.len()));
-        println!(
-            "{:<col_ip$} {:<col_ip$} {:>col_n$} {:>col_t$}",
-            "Average",
-            "",
-            "",
-            format!("{:.3}", avg.as_secs_f64()),
-        );
+
+        let mut results: Vec<(&PeerKey, &PeerTiming)> = s
+            .measuring_peers
+            .iter()
+            .filter_map(|k| s.peers.get(k).map(|t| (k, t)))
+            .collect();
+        results.sort_by_key(|(_, t)| t.reached_at.unwrap_or(Duration::MAX));
+
+        for ((local_ip, remote_ip), timing) in &results {
+            let time_str = timing
+                .reached_at
+                .map(|d| format!("{:.3}", d.as_secs_f64()))
+                .unwrap_or_else(|| "N/A".to_string());
+            println!(
+                "{:<col_ip$} {:<col_ip$} {:>col_n$} {:>col_t$}",
+                local_ip.to_string(),
+                remote_ip.to_string(),
+                timing.since_start(),
+                time_str,
+            );
+        }
+
+        let reached: Vec<Duration> = results.iter().filter_map(|(_, t)| t.reached_at).collect();
+        if !reached.is_empty() {
+            let avg = reached.iter().sum::<Duration>() / reached.len() as u32;
+            println!("{}", "-".repeat(header.len()));
+            println!(
+                "{:<col_ip$} {:<col_ip$} {:>col_n$} {:>col_t$}",
+                "Average",
+                "",
+                "",
+                format!("{:.3}", avg.as_secs_f64()),
+            );
+        }
     }
 
+    if interrupted {
+        // Close the sessions cleanly, then exit without waiting on a pending
+        // --prompt stdin read (the runtime would block on it).
+        server.wait().await?;
+        std::io::Write::flush(&mut std::io::stdout())?;
+        std::process::exit(0);
+    }
     Ok(())
 }

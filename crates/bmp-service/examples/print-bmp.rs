@@ -48,6 +48,7 @@ use axum::{Json, Router};
 use clap::Parser;
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use netgauze_bmp_pkt::codec::BmpCodecDecoderError;
 use netgauze_bmp_pkt::{BmpMessage, BmpPeerType, PeerHeader};
@@ -352,6 +353,8 @@ struct Recorder {
     buf: Arc<Mutex<Buffer>>,
     /// Carries `Buffer::next`; /records?wait= waits on it.
     next_tx: watch::Sender<u64>,
+    /// Cancelled at shutdown: long-polls return what they have right away.
+    stop: CancellationToken,
 }
 
 impl Recorder {
@@ -365,6 +368,7 @@ impl Recorder {
             max: max.map(|m| m as usize),
             buf: Arc::new(Mutex::new(Buffer::default())),
             next_tx: watch::channel(0).0,
+            stop: CancellationToken::new(),
         }
     }
 
@@ -555,6 +559,12 @@ impl Handler for Printer {
             view: None,
         };
         rec.push(&mut buf, meta, json);
+    }
+
+    fn on_shutdown(&self) {
+        if let Some(rec) = &self.rec {
+            rec.stop.cancel();
+        }
     }
 
     fn status(&self) -> Option<Value> {
@@ -861,7 +871,8 @@ async fn records(p: &Printer, q: HashMap<String, String>, allow_filter: bool) ->
             let buf = rec.buf.lock().unwrap();
             let s = since.unwrap_or(buf.first());
             let (chunks, count, next) = collect(&buf, s, &q);
-            let expired = deadline.is_none_or(|d| tokio::time::Instant::now() >= d);
+            let expired = deadline.is_none_or(|d| tokio::time::Instant::now() >= d)
+                || rec.stop.is_cancelled();
             if count > 0 || expired {
                 break (chunks, buf.first(), next, buf.dropped);
             }
@@ -869,7 +880,10 @@ async fn records(p: &Printer, q: HashMap<String, String>, allow_filter: bool) ->
             since = Some(next);
             next_rx.borrow_and_update();
         }
-        let _ = tokio::time::timeout_at(deadline.unwrap(), next_rx.changed()).await;
+        tokio::select! {
+            _ = tokio::time::timeout_at(deadline.unwrap(), next_rx.changed()) => {}
+            _ = rec.stop.cancelled() => {}
+        }
     };
 
     let mut head = format!(
@@ -979,8 +993,10 @@ async fn main() -> Result<(), BoxError> {
         .route("/mark", get(api_mark))
         .with_state(printer.clone());
 
-    let server =
+    let mut server =
         common::start("print-bmp", &cli.common, printer, EventOut::Handler, routes).await?;
-    server.await??;
+    // Returns after POST /shutdown or a signal, once every session is closed.
+    server.wait().await?;
+    std::io::Write::flush(&mut std::io::stdout())?;
     Ok(())
 }
