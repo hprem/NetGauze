@@ -9,9 +9,10 @@ message it receives and prints it as one line of JSON. It can also:
 - pause, resume, clear and redial individual sessions through the REST API
 - report per-session state and the kernel's `TCP_INFO` for each socket
 
-See also: [print-bmp-stats](README.print-bmp-stats.md), which shares the same connection
-handling, CLI options and common REST endpoints, but prints per-RIB counters instead of
-messages.
+See also [print-bmp-stats](README.print-bmp-stats.md), which prints per-RIB counters
+instead of messages, and [print-bmp-time](README.print-bmp-time.md), which measures how
+long each session takes to advertise N prefixes. Both share print-bmp's connection
+handling, CLI options and common REST endpoints.
 
 ## Build
 
@@ -138,6 +139,8 @@ With `--record`, `"seq"` is the first field.
 | `peer` | `eof_mid_message` | The connection closed in the middle of a BMP message. |
 | `peer` | errno name, e.g. `ECONNRESET` | A socket error. |
 | `local` | `api_clear` | Closed by `/clear`. |
+| `local` | `api_shutdown` | Closed by `POST /shutdown`. |
+| `local` | `signal` | Closed because the process got SIGINT (Ctrl-C) or SIGTERM. |
 | `local` | `decode_error` | The stream could not be followed, or a message failed to decode with `--close-on-decode-error`. |
 
 ## Authentication
@@ -208,6 +211,7 @@ Endpoints shown as `GET|POST` accept either method.
 | `/pause/client/<ip>[:<port>]` | GET\|POST | Stop reading a client's sockets |
 | `/resume/conn_id/<id>` | GET\|POST | Resume reading |
 | `/resume/client/<ip>[:<port>]` | GET\|POST | Resume reading |
+| `/shutdown` | POST | Shut the process down cleanly |
 | `/records` | GET | Recorded lines (`--record`) |
 | `/records/filter` | GET | Recorded lines, filtered (`--record`) |
 | `/records/stats` | GET | Record counts by kind and type (`--record`) |
@@ -358,6 +362,33 @@ Each change emits a `paused` or `resumed` event.
 
 `result` is one of `paused`, `already paused`, `resumed` or `already running`.
 
+### `POST /shutdown`
+
+This shuts the process down cleanly. It is **POST only**: a GET returns 405, so a
+browser, link preview or prefetch can't trigger it. Like every endpoint, it requires the
+access token when one is set.
+
+```json
+{"status": "shutting down", "pid": 1879015, "sessions": 2}
+```
+
+The response is `202 Accepted`. If a shutdown is already in progress, `status` is
+`already shutting down`. Then:
+
+1. It stops accepting new sessions (listen mode) and stops dialing and redialing
+   (connect mode), regardless of `--reconnect`.
+2. It closes every live session. Each emits a `closed` event with `by: local` and
+   `reason: api_shutdown`.
+3. Pending `/records?wait=` long-polls return right away with what they have.
+4. The REST API finishes in-flight requests, stdout is flushed, and the process exits
+   with code 0. This normally takes a few milliseconds; the waits are capped at 5s for
+   sessions and 2s for REST requests.
+
+`/status` reports `"status": "shutting_down"` while this happens.
+
+**Signals:** SIGINT (Ctrl-C) and SIGTERM take the same clean path, with
+`reason: signal` on the `closed` events. A second signal exits immediately with code 130.
+
 ### Records (`--record`)
 
 Every `Received:` and `Event:` line is also stored as a record. Records keep the same
@@ -475,4 +506,5 @@ curl -X POST -H "$AUTH" $API/clear/conn_id/3
 curl -X POST -H "$AUTH" $API/reconnect/client/192.0.2.1
 curl -H "$AUTH" "$API/records?since=0&limit=100"
 curl -H "$AUTH" $API/records/stats
+curl -X POST -H "$AUTH" $API/shutdown
 ```

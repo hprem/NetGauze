@@ -85,6 +85,32 @@ and UDP-Notif from PCAP files into JSON Lines format.
 cargo run -p netgauze-pcap-decoder -- --protocol bmp --ports 11019 input.pcap -o output.jsonl
 ```
 
+### BMP Collectors (print-bmp\*)
+
+Three standalone BMP collectors, built as examples of
+[`netgauze-bmp-service`](crates/bmp-service/README.md):
+
+| Binary | What it does | Docs |
+|---|---|---|
+| `print-bmp` | Prints every BMP message as JSON. It can also keep a compressed, sequence-numbered record of everything it receives and serve it over REST, with filters and long-polling. | [README.print-bmp.md](crates/bmp-service/examples/README.print-bmp.md) |
+| `print-bmp-stats` | Counts messages and prefixes per BMP session and per RIB view (Loc-RIB, Adj-RIB-In/Out pre- and post-policy, mirroring), printed as a periodic table and served over REST. | [README.print-bmp-stats.md](crates/bmp-service/examples/README.print-bmp-stats.md) |
+| `print-bmp-time` | Measures how long each BMP session takes to advertise a target number of prefixes. | [README.print-bmp-time.md](crates/bmp-service/examples/README.print-bmp-time.md) |
+
+All three share the same connection handling and common REST API:
+
+- listen for BMP sessions, or dial out to speakers (`--connect`, `--sessions`,
+  `--reconnect`)
+- per-session status, pause/resume, clear and reconnect
+- the kernel's `TCP_INFO` for each socket
+- token authentication and zstd/gzip response compression
+- a clean `POST /shutdown`
+
+```bash
+cargo run --release -p netgauze-bmp-service --example print-bmp -- --api-addr 127.0.0.1
+cargo run --release -p netgauze-bmp-service --example print-bmp-stats -- -i 5
+cargo run --release -p netgauze-bmp-service --example print-bmp-time -- -c 10 -n 2000000 --watch rib
+```
+
 ## Foundational Crates
 
 These crates provide shared infrastructure used across the protocol libraries:

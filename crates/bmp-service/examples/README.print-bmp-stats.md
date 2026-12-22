@@ -10,7 +10,7 @@ session is decoded on its own task, and the counters are updated under a short,
 uncontended lock.
 
 It shares its connection handling, CLI options and common REST endpoints with
-[print-bmp](README.print-bmp.md): connect mode, `--sessions`, pause/resume, clear,
+[print-bmp](README.print-bmp.md) and [print-bmp-time](README.print-bmp-time.md): connect mode, `--sessions`, pause/resume, clear,
 reconnect, `TCP_INFO`, `/status` and token auth all work the same way. This page
 describes the shared parts briefly and refers to the print-bmp page for the full detail.
 
@@ -181,6 +181,7 @@ zstd when the `zstandard` package is installed.
 | `/pause/client/<ip>[:<port>]` | GET\|POST | Stop reading a client's sockets |
 | `/resume/conn_id/<id>` | GET\|POST | Resume reading |
 | `/resume/client/<ip>[:<port>]` | GET\|POST | Resume reading |
+| `/shutdown` | POST | Print a final stats table, then shut down cleanly |
 
 The six counter endpoints are specific to print-bmp-stats. All the others are shared with
 print-bmp and documented in full in
@@ -212,6 +213,21 @@ Each returns one entry per **active** BMP session, sorted by (local IP, remote I
 
 `updates` is the number of RouteMirroring messages; `routes` is the number of prefixes in
 the mirrored BGP UPDATEs.
+
+### `POST /shutdown`
+
+This shuts down cleanly, and so do SIGINT (Ctrl-C) and SIGTERM:
+
+1. It prints a final table, `=== BMP Stats (final, shutting down) ===`, to stdout. The
+   final table lists **every** peer seen, not just the active ones, because the
+   sessions are closing at that point.
+2. It closes every session. The `closed` events, on stderr, have reason `api_shutdown`
+   or `signal`.
+3. It exits with code 0.
+
+The response is `202 {"status": "shutting down", "pid": ..., "sessions": N}`. It is POST
+only: a GET returns 405. See
+[print-bmp → POST /shutdown](README.print-bmp.md#post-shutdown) for the details.
 
 ### `GET /status`
 
@@ -266,4 +282,5 @@ curl -X POST -H "$AUTH" $API/pause/client/10.0.0.2
 curl -H "$AUTH" $API/status/client/10.0.0.2
 curl -X POST -H "$AUTH" $API/resume/client/10.0.0.2
 curl -H "$AUTH" $API/tcp_info/client/10.0.0.2
+curl -X POST -H "$AUTH" $API/shutdown     # final table, then exit
 ```
