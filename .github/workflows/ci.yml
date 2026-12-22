@@ -58,6 +58,9 @@ jobs:
   test:
     name: Rust ${{matrix.rust}}
     runs-on: ubuntu-latest
+    # Tests run on pushes to main and from release.yml; a pull request only
+    # gets fmt and clippy.
+    if: ${{ github.event_name != 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:
