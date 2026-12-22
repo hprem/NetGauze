@@ -33,6 +33,11 @@
 //!   GET|POST  /pause/client/<ip>[:<port>]
 //!   GET|POST  /resume/conn_id/<id>
 //!   GET|POST  /resume/client/<ip>[:<port>]
+//!   POST      /shutdown
+//!
+//! POST /shutdown, SIGINT (Ctrl-C) and SIGTERM all shut down cleanly: stop
+//! accepting/dialing, close every session (emitting `closed` events), then
+//! return from [`Server::wait`]. A second signal exits immediately.
 //!
 //! With --api-token (or the BMP_API_TOKEN environment variable) every
 //! endpoint requires `Authorization: Bearer <token>`, or HTTP Basic auth with
@@ -54,7 +59,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -63,6 +68,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::bytes::BytesMut;
 use tokio_util::codec::{Decoder, Framed};
+use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
 use tracing::level_filters::LevelFilter;
@@ -78,6 +84,11 @@ use std::os::fd::{AsRawFd, RawFd};
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 const DEFAULT_LISTEN_PORT: u16 = 33000;
+
+/// How long a shutdown waits for sessions to close, and then for in-flight
+/// REST requests (e.g. long-polls) to finish.
+const SHUTDOWN_SESSIONS_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// REST responses smaller than this are sent uncompressed.
 const COMPRESS_MIN_BYTES: u16 = 1024;
@@ -171,6 +182,10 @@ pub trait Handler: Send + Sync + 'static {
     /// Called for every connection event, after it is printed per [`EventOut`].
     fn on_event(&self, _event: &Event) {}
 
+    /// Called once when a shutdown starts, before sessions are closed (e.g. to
+    /// release long-polling REST requests).
+    fn on_shutdown(&self) {}
+
     /// Example-specific fields for /status, reported under "details".
     fn status(&self) -> Option<Value> {
         None
@@ -223,7 +238,8 @@ struct ConnEntry {
     #[cfg(unix)]
     fd: RawFd,
     /// Taken and fired by /clear to close the session locally.
-    close_tx: Option<oneshot::Sender<()>>,
+    /// Carries the `closed` event's reason.
+    close_tx: Option<oneshot::Sender<&'static str>>,
     /// true while /pause is in effect: the session stops reading the socket.
     pause: watch::Sender<bool>,
     paused_since: Option<String>,
@@ -274,9 +290,54 @@ struct App {
     reconnect: Option<Duration>,
     close_on_decode_error: bool,
     counters: Counters,
+    /// Cancelled when a shutdown starts (POST /shutdown or a signal)
+    shutdown: CancellationToken,
+    shutdown_reason: Mutex<Option<&'static str>>,
+    /// Cancelled once every session has closed after a shutdown request
+    stopped: CancellationToken,
 }
 
 impl App {
+    /// Start a clean shutdown; false if one is already in progress.
+    fn request_shutdown(self: &Arc<Self>, reason: &'static str) -> bool {
+        {
+            let mut r = self.shutdown_reason.lock().unwrap();
+            if r.is_some() {
+                return false;
+            }
+            *r = Some(reason);
+        }
+        tracing::info!("shutting down ({reason})");
+        self.shutdown.cancel();
+        self.handler.on_shutdown();
+        let app = self.clone();
+        tokio::spawn(async move {
+            let deadline = Instant::now() + SHUTDOWN_SESSIONS_TIMEOUT;
+            // Sweep more than once: a session accepted just before the
+            // cancel may register a moment later.
+            for round in 0.. {
+                {
+                    let mut conns = app.conns.lock().unwrap();
+                    if conns.is_empty() && round > 0 {
+                        break;
+                    }
+                    for c in conns.values_mut() {
+                        if let Some(tx) = c.close_tx.take() {
+                            let _ = tx.send(reason);
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    tracing::warn!("shutdown: some sessions did not close in time");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            app.stopped.cancel();
+        });
+        true
+    }
+
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -468,7 +529,7 @@ async fn run_session(app: Arc<App>, id: u64, stream: TcpStream, slot: Option<usi
     let remote = stream
         .peer_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let (close_tx, mut close_rx) = oneshot::channel::<()>();
+    let (close_tx, mut close_rx) = oneshot::channel::<&'static str>();
     let (pause_tx, mut pause_rx) = watch::channel(false);
     let messages = Arc::new(AtomicU64::new(0));
     app.conns.lock().unwrap().insert(
@@ -507,7 +568,7 @@ async fn run_session(app: Arc<App>, id: u64, stream: TcpStream, slot: Option<usi
         // fills and TCP flow control pushes back on the speaker.
         let paused = *pause_rx.borrow_and_update();
         tokio::select! {
-            _ = &mut close_rx => break ("local", "api_clear".to_string()),
+            r = &mut close_rx => break ("local", r.unwrap_or("api_clear").to_string()),
             // The sender lives in the registry entry until we remove it below.
             _ = pause_rx.changed() => continue,
             item = framed.next(), if !paused => match item {
@@ -560,7 +621,10 @@ async fn run_session(app: Arc<App>, id: u64, stream: TcpStream, slot: Option<usi
 
 async fn accept_loop(app: Arc<App>, listener: TcpListener) -> io::Result<()> {
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = tokio::select! {
+            r = listener.accept() => r?,
+            _ = app.shutdown.cancelled() => return Ok(()),
+        };
         let id = app.next_id();
         tokio::spawn(run_session(app.clone(), id, stream, None));
     }
@@ -585,7 +649,14 @@ async fn run_slot(app: Arc<App>, idx: usize) {
     loop {
         *slot.state.lock().unwrap() = SlotState::Dialing;
         let id = app.next_id();
-        match dial(slot.source, slot.target).await {
+        let dialed = tokio::select! {
+            r = dial(slot.source, slot.target) => r,
+            _ = app.shutdown.cancelled() => return,
+        };
+        if app.shutdown.is_cancelled() {
+            return;
+        }
+        match dialed {
             Ok(stream) => {
                 *slot.state.lock().unwrap() = SlotState::Connected(id);
                 run_session(app.clone(), id, stream, Some(idx)).await;
@@ -607,12 +678,16 @@ async fn run_slot(app: Arc<App>, idx: usize) {
             }
         }
         *slot.state.lock().unwrap() = SlotState::Waiting;
-        match app.reconnect {
-            Some(delay) => tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = slot.reconnect_now.notified() => {}
-            },
-            None => slot.reconnect_now.notified().await,
+        let delay = async {
+            match app.reconnect {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = delay => {}
+            _ = slot.reconnect_now.notified() => {}
+            _ = app.shutdown.cancelled() => return,
         }
     }
 }
@@ -662,7 +737,7 @@ async fn api_status(State(app): State<Arc<App>>) -> Json<Value> {
     };
     let c = &app.counters;
     let mut v = json!({
-        "status": "running",
+        "status": if app.shutdown.is_cancelled() { "shutting_down" } else { "running" },
         "program": app.program,
         "pid": std::process::id(),
         "started_at": app.started_at,
@@ -824,7 +899,7 @@ fn clear_where(app: &App, pred: impl Fn(u64, &ConnEntry) -> bool) -> ApiResult {
         if pred(*id, c)
             && let Some(tx) = c.close_tx.take()
         {
-            let _ = tx.send(());
+            let _ = tx.send("api_clear");
             cleared.push(*id);
         }
     }
@@ -1104,8 +1179,54 @@ async fn require_token(State(token): State<Arc<str>>, req: Request, next: Next) 
         .into_response()
 }
 
+/// Shut the process down cleanly. The response is sent before sessions close.
+async fn api_shutdown(State(app): State<Arc<App>>) -> ApiResult {
+    let sessions = app.conns.lock().unwrap().len();
+    let status = if app.request_shutdown("api_shutdown") {
+        "shutting down"
+    } else {
+        "already shutting down"
+    };
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "status": status, "pid": std::process::id(), "sessions": sessions })),
+    )
+}
+
+/// SIGINT/SIGTERM start a clean shutdown; a second one exits at once.
+async fn handle_signals(app: Arc<App>) {
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    loop {
+        #[cfg(unix)]
+        let sigterm = async {
+            match term.as_mut() {
+                Some(t) => {
+                    t.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let sigterm = std::future::pending::<()>();
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => {
+                if r.is_err() {
+                    return; // no signal support
+                }
+            }
+            _ = sigterm => {}
+        }
+        if !app.request_shutdown("signal") {
+            eprintln!("second signal: exiting now");
+            std::process::exit(130);
+        }
+    }
+}
+
 fn api_router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/shutdown", post(api_shutdown))
         .route("/status", get(api_status))
         .route("/status/conn_id/{id}", get(api_status_id))
         .route("/status/client/{client}", get(api_status_client))
@@ -1156,6 +1277,44 @@ fn source_addr(local_ip: IpAddr, port: u16, target: SocketAddr) -> Result<Socket
     Ok(SocketAddr::new(ip, port))
 }
 
+/// A running collector, returned by [`start`].
+pub struct Server {
+    /// None once it has completed (a JoinHandle must not be polled again)
+    bmp: Option<JoinHandle<io::Result<()>>>,
+    api: Option<JoinHandle<()>>,
+    app: Arc<App>,
+}
+
+impl Server {
+    /// Cancelled as soon as a shutdown starts, for examples with their own
+    /// main loop (sessions are still closing at that point).
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.app.shutdown.clone()
+    }
+
+    /// Wait until a shutdown has completed: every session closed (its
+    /// `closed` event emitted) and in-flight REST requests answered. Returns
+    /// an error if the BMP listener fails first.
+    pub async fn wait(&mut self) -> Result<(), BoxError> {
+        let mut ended = None;
+        if let Some(bmp) = self.bmp.as_mut() {
+            tokio::select! {
+                r = bmp => ended = Some(r),
+                _ = self.app.stopped.cancelled() => {}
+            }
+        }
+        if let Some(r) = ended {
+            self.bmp = None;
+            r??; // the listener failed; Ok only after a shutdown cancelled it
+        }
+        self.app.stopped.cancelled().await;
+        if let Some(api) = self.api.take() {
+            let _ = tokio::time::timeout(SHUTDOWN_API_TIMEOUT, api).await;
+        }
+        Ok(())
+    }
+}
+
 /// Bind the BMP listener (or set up --connect slots) and the REST API, then
 /// run them in the background. `extra_routes` are merged into the REST API
 /// alongside the common endpoints. Bind errors are returned here; the handle
@@ -1166,7 +1325,7 @@ pub async fn start(
     handler: Arc<dyn Handler>,
     events: EventOut,
     extra_routes: Router,
-) -> Result<JoinHandle<io::Result<()>>, BoxError> {
+) -> Result<Server, BoxError> {
     let mut slots = Vec::new();
     for (t, target) in args.connect.iter().enumerate() {
         for s in 0..args.sessions {
@@ -1214,8 +1373,13 @@ pub async fn start(
         reconnect: args.reconnect.map(Duration::from_secs),
         close_on_decode_error: args.close_on_decode_error,
         counters: Counters::default(),
+        shutdown: CancellationToken::new(),
+        shutdown_reason: Mutex::new(None),
+        stopped: CancellationToken::new(),
     });
+    tokio::spawn(handle_signals(app.clone()));
 
+    let mut api_task = None;
     if let Some(api_socket) = api {
         let api_listener = TcpListener::bind(api_socket).await?;
         tracing::info!("REST API listening on {api_socket}");
@@ -1244,16 +1408,24 @@ pub async fn start(
                 .gzip(true)
                 .compress_when(DefaultPredicate::new().and(SizeAbove::new(COMPRESS_MIN_BYTES))),
         );
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(api_listener, router).await {
+        let stop = app.shutdown.clone();
+        api_task = Some(tokio::spawn(async move {
+            // Graceful: stop accepting, let in-flight requests (including the
+            // /shutdown response itself) finish.
+            if let Err(e) = axum::serve(api_listener, router)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+            {
                 tracing::error!("REST API server error: {e}");
             }
-        });
+        }));
     }
 
-    Ok(match listener {
-        Some((l, _)) => tokio::spawn(accept_loop(app, l)),
+    let bmp_app = app.clone();
+    let bmp = match listener {
+        Some((l, _)) => tokio::spawn(accept_loop(bmp_app, l)),
         None => tokio::spawn(async move {
+            let app = bmp_app;
             let tasks: Vec<_> = (0..app.slots.len())
                 .map(|i| tokio::spawn(run_slot(app.clone(), i)))
                 .collect();
@@ -1262,5 +1434,10 @@ pub async fn start(
             }
             Ok(())
         }),
+    };
+    Ok(Server {
+        bmp: Some(bmp),
+        api: api_task,
+        app,
     })
 }
