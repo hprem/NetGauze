@@ -71,6 +71,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - example: print-bmp-stats
             target: x86_64-unknown-linux-gnu
+          - example: print-bmp-time
+            target: x86_64-unknown-linux-gnu
     env:
       # bmp-service pulls no external libraries (pure Rust deps only), so no
       # libcurl/pcre2 setup is needed here.
@@ -121,6 +123,8 @@ jobs:
           - example: print-bmp
             ubuntu: "24.04"
           - example: print-bmp-stats
+            ubuntu: "24.04"
+          - example: print-bmp-time
             ubuntu: "24.04"
     steps:
       - name: Download artifact
