@@ -1,7 +1,8 @@
 # Releasing the print-bmp* example binaries
 
 The `BMP examples` workflow (`.github/workflows/bmp-examples.yml`) builds
-`print-bmp` and `print-bmp-stats` for `x86_64-unknown-linux-gnu` on Ubuntu
+`print-bmp`, `print-bmp-stats` and `print-bmp-time` for `x86_64-unknown-linux-gnu` on
+Ubuntu
 24.04, verifies each binary starts inside an Ubuntu 24.04 container, and
 publishes them as workflow artifacts named
 `netgauze-<example>-<version>-g<sha>-x86_64-unknown-linux-gnu`.
